@@ -54,9 +54,14 @@ final class VideoRotation {
         float deskV = clamp((point[1] - screenRect[1]) / screenHeight, 0f, 1f);
         int bufTop = layout.bufferHeight - (layout.glViewportY + layout.glViewportHeight);
         int rightMargin = layout.bufferWidth - (layout.glViewportX + layout.glViewportWidth);
+        // 竖屏编码流（frameW < frameH）旋转 90°/270° 为横向桌面时，主机逻辑高度对应短边 frameW；
+        // 用 glViewportWidth 作为 Y 轴跨度可在代数上消去 frameH/frameW 拉伸，适配任意分辨率。
+        boolean sideways = (turns & 1) != 0;
+        int sdkSpanY = sideways && layout.glViewportWidth < layout.glViewportHeight
+                ? layout.glViewportWidth : layout.glViewportHeight;
         point[0] = clampToSdkAxis(layout.glViewportX + deskU * layout.glViewportWidth,
                 layout.glViewportX, rightMargin, layout.glViewportWidth);
-        point[1] = clampToSdkAxis(bufTop + deskV * layout.glViewportHeight,
+        point[1] = clampToSdkAxis(bufTop + deskV * sdkSpanY,
                 bufTop, layout.glViewportY, layout.glViewportHeight);
     }
 

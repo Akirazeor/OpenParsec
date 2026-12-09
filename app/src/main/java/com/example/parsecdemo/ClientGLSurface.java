@@ -35,7 +35,11 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private int glViewportY = 0;
     private int glViewportWidth = 0;
     private int glViewportHeight = 0;
-    private int videoQuarterTurns;
+    private boolean viewportSynced = false;
+    private volatile int videoQuarterTurns;
+    private static final int CURSOR_NOTICE_NONE = 0;
+    private static final int CURSOR_NOTICE_HIDE = 1;
+    private static final int CURSOR_NOTICE_SHOW = 2;
     private final Matrix videoMatrix = new Matrix();
     private final float[] videoMatrixValues = new float[9];
     private final float[] mappedInput = new float[2];
@@ -53,8 +57,10 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private long inputDiagnosticLastMove;
     private float inputDiagnosticLastX, inputDiagnosticLastY;
 
-    private boolean trackpadMode = true;
+    private volatile boolean trackpadMode = true;
     private float sensitivity = 1.6f;
+    private float relAccumX = 0f;
+    private float relAccumY = 0f;
     /** Set by external mouse-button row: when any virtual mouse button is held,
      *  the trackpad surface should NOT generate tap-clicks (we're in drag mode). */
     private volatile boolean externalButtonHeld = false;
@@ -75,8 +81,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     /** User-configurable scroll sensitivity multiplier (Settings → Interactivity).
      *  1.0 = default, < 1.0 = slower, > 1.0 = faster. */
     private volatile float scrollSensitivity = 1.0f;
-    private float cursorX = 0f;
-    private float cursorY = 0f;
+    private volatile float cursorX = 0f;
+    private volatile float cursorY = 0f;
     private float lastX = 0f;
     private float lastY = 0f;
     private float downX = 0f;
@@ -195,7 +201,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         setScaleY(zoom);
         setTranslationX(panX);
         setTranslationY(panY);
-        notifyCursor(trackpadMode);
+        notifyCursor(shouldShowLocalCursor());
     }
 
     /** Clamp pan so the scaled surface can't be dragged completely off the
@@ -250,6 +256,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         synchronized (parsecLock) {
             this.parsec = parsec;
             this.parsecAlive = parsec != null;
+            this.viewportSynced = false;
             if (parsecAlive && surfaceWidth > 0 && surfaceHeight > 0
                     && (renderer == null || !renderer.resizePending)) {
                 parsec.clientSetDimensions(surfaceWidth, surfaceHeight);
@@ -264,15 +271,27 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
     public void setTrackpadMode(boolean enabled) {
         this.trackpadMode = enabled;
-        if (enabled) {
-            if (getWidth() > 0 && getHeight() > 0) {
-                cursorX = getWidth() / 2f;
-                cursorY = getHeight() / 2f;
-                sendAbsoluteMotionMapped(cursorX, cursorY);
-                notifyCursor(true);
-            }
-        } else {
+        resetRelativeAccumulator();
+        if (!enabled || relativeMouseMode) {
             notifyCursor(false);
+            return;
+        }
+        if (getWidth() > 0 && getHeight() > 0) {
+            cursorX = getWidth() / 2f;
+            cursorY = getHeight() / 2f;
+            sendAbsoluteMotionMapped(cursorX, cursorY);
+            notifyCursor(true);
+        }
+    }
+
+    private boolean shouldShowLocalCursor() {
+        return trackpadMode && !relativeMouseMode;
+    }
+
+    private void resetRelativeAccumulator() {
+        synchronized (parsecLock) {
+            relAccumX = 0f;
+            relAccumY = 0f;
         }
     }
 
@@ -334,6 +353,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         lastMousePositionValid = false;
         scrollMode = false;
         scrollAccum = 0f;
+        resetRelativeAccumulator();
         externalButtonHeld = false;
         downTime = 0L;
         downX = downY = 0f;
@@ -357,7 +377,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (getWidth() > 0 && getHeight() > 0) {
             cursorX = getWidth() / 2f;
             cursorY = getHeight() / 2f;
-            if (trackpadMode && !relativeMouseMode) {
+            if (shouldShowLocalCursor()) {
                 sendAbsoluteMotionMapped(cursorX, cursorY);
                 notifyCursor(true);
             }
@@ -425,6 +445,9 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         int next = quarterTurns & 3;
         if (videoQuarterTurns == next) return;
         videoQuarterTurns = next;
+        synchronized (parsecLock) {
+            viewportSynced = false;
+        }
         updateVideoLayout(getWidth(), getHeight());
     }
 
@@ -440,6 +463,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
             boolean resized = surfaceWidth != bufferWidth || surfaceHeight != bufferHeight;
             if (resized) {
                 glViewportX = glViewportY = glViewportWidth = glViewportHeight = 0;
+                viewportSynced = false;
                 if (renderer != null) renderer.resizePending = true;
             }
             surfaceWidth = bufferWidth;
@@ -551,6 +575,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                 int[] dimensions = new int[2];
                 int[] diagnosticViewport = new int[4];
                 while (!stopping) {
+                    int cursorNotice = CURSOR_NOTICE_NONE;
                     synchronized (parsecLock) {
                         if (stopping) break;
                         if (resizePending) {
@@ -577,6 +602,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                             surfaceWidth = dimensions[0];
                             surfaceHeight = dimensions[1];
                             glViewportX = glViewportY = glViewportWidth = glViewportHeight = 0;
+                            viewportSynced = false;
                             glClient = null;
                             resizePending = false;
                             GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -586,21 +612,14 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                         if (parsecAlive && parsec != null) {
                             if (glClient != parsec) {
                                 glClient = parsec;
+                                viewportSynced = false;
                                 glClient.clientSetDimensions(surfaceWidth, surfaceHeight);
                             }
                             parsec.clientPollAudio();
                             parsec.clientPollEvents();
                             parsec.clientGLRenderFrame();
                             GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, diagnosticViewport, 0);
-                            if (diagnosticViewport[2] > 0 && diagnosticViewport[3] > 0
-                                    && diagnosticViewport[0] >= 0 && diagnosticViewport[1] >= 0
-                                    && diagnosticViewport[0] + diagnosticViewport[2] <= surfaceWidth
-                                    && diagnosticViewport[1] + diagnosticViewport[3] <= surfaceHeight) {
-                                glViewportX = diagnosticViewport[0];
-                                glViewportY = diagnosticViewport[1];
-                                glViewportWidth = diagnosticViewport[2];
-                                glViewportHeight = diagnosticViewport[3];
-                            }
+                            cursorNotice = updateViewportAndSyncLocked(diagnosticViewport);
                             if (inputDiagnosticEnabled && inputDiagnosticViewportPending) {
                                 inputDiagnosticViewportPending = false;
                                 synchronized (inputDiagnosticLines) {
@@ -614,6 +633,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
                         }
                     }
+                    if (cursorNotice == CURSOR_NOTICE_HIDE) notifyCursor(false);
+                    else if (cursorNotice == CURSOR_NOTICE_SHOW) notifyCursor(true);
                     if (!EGL14.eglSwapBuffers(display, window)) {
                         if (stopping) break;
                         checkEgl(false, "eglSwapBuffers");
@@ -723,12 +744,16 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
     private float panLastCx = 0f, panLastCy = 0f;
 
-    /** 相对位移保持正向桌面轴；触摸应用灵敏度，硬件相对鼠标保留原始增量。 */
+    /** 相对位移保持正向桌面轴并累计亚像素余量；触摸应用灵敏度，硬件相对鼠标保留原始增量。 */
     private void sendRelativeMotion(float dx, float dy, float scale) {
         synchronized (parsecLock) {
             if (!parsecAlive || parsec == null) return;
-            int rx = Math.round(dx * scale);
-            int ry = Math.round(dy * scale);
+            relAccumX += dx * scale;
+            relAccumY += dy * scale;
+            int rx = Math.round(relAccumX);
+            int ry = Math.round(relAccumY);
+            relAccumX -= rx;
+            relAccumY -= ry;
             if (inputDiagnosticEnabled && inputDiagnosticSample) {
                 recordInputDiagnostic("relative input=" + dx + "," + dy + " sdk=" + rx + "," + ry);
             }
@@ -963,7 +988,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                 // finger lands and turns this into a 2-finger scroll.
                 gestureStartCursorX = cursorX;
                 gestureStartCursorY = cursorY;
-                if (!relativeMouseMode) notifyCursor(true);
+                resetRelativeAccumulator();
+                if (shouldShowLocalCursor()) notifyCursor(true);
 
                 // Tap-tap-hold drag: if this DOWN follows a quick recent tap-up
                 // near the same spot, engage left-button drag for this gesture.
@@ -991,7 +1017,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                 // Restore the cursor to where the gesture started so the brief
                 // one-finger drift before finger 2 landed doesn't leak through
                 // to the host as a small mouse move.
-                if (!relativeMouseMode) {
+                resetRelativeAccumulator();
+                if (shouldShowLocalCursor()) {
                     cursorX = gestureStartCursorX;
                     cursorY = gestureStartCursorY;
                     sendAbsoluteMotionMapped(cursorX, cursorY);
@@ -1156,6 +1183,57 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
+    /** 首帧有效视口就绪或视口变更时同步主机光标，并为相对触控板预热 SDK 的 inBounds 点击门槛。 */
+    private int updateViewportAndSyncLocked(int[] viewport) {
+        if (!isValidViewport(viewport)) return CURSOR_NOTICE_NONE;
+        boolean changed = viewport[0] != glViewportX || viewport[1] != glViewportY
+                || viewport[2] != glViewportWidth || viewport[3] != glViewportHeight;
+        glViewportX = viewport[0];
+        glViewportY = viewport[1];
+        glViewportWidth = viewport[2];
+        glViewportHeight = viewport[3];
+        if (!changed && viewportSynced) return CURSOR_NOTICE_NONE;
+        viewportSynced = true;
+        return syncCursorForViewportLocked();
+    }
+
+    private boolean isValidViewport(int[] viewport) {
+        return viewport[2] > 0 && viewport[3] > 0
+                && viewport[0] >= 0 && viewport[1] >= 0
+                && viewport[0] + viewport[2] <= surfaceWidth
+                && viewport[1] + viewport[3] <= surfaceHeight;
+    }
+
+    private int syncCursorForViewportLocked() {
+        int viewWidth = getWidth();
+        int viewHeight = getHeight();
+        if (!parsecAlive || parsec == null || surfaceWidth <= 0 || surfaceHeight <= 0
+                || viewWidth <= 0 || viewHeight <= 0) {
+            return CURSOR_NOTICE_NONE;
+        }
+        if (relativeMouseMode) {
+            sendAbsoluteMotionMapped(viewWidth / 2f, viewHeight / 2f);
+            return CURSOR_NOTICE_HIDE;
+        }
+        if (trackpadMode) {
+            sendAbsoluteMotionMapped(cursorX, cursorY);
+            return CURSOR_NOTICE_SHOW;
+        }
+        return CURSOR_NOTICE_NONE;
+    }
+
+    private void fillViewportLayoutLocked(int viewWidth, int viewHeight) {
+        viewportLayout.viewWidth = viewWidth;
+        viewportLayout.viewHeight = viewHeight;
+        viewportLayout.bufferWidth = surfaceWidth;
+        viewportLayout.bufferHeight = surfaceHeight;
+        viewportLayout.glViewportX = glViewportX;
+        viewportLayout.glViewportY = glViewportY;
+        viewportLayout.glViewportWidth = glViewportWidth;
+        viewportLayout.glViewportHeight = glViewportHeight;
+        viewportLayout.quarterTurns = videoQuarterTurns;
+    }
+
     /** View 缩放/平移由 Android 逆变换；视频旋转仅转正纹理，此处按实际可见视口正向映射到 SDK。 */
     private void sendAbsoluteMotionMapped(float clientX, float clientY) {
         synchronized (parsecLock) {
@@ -1163,15 +1241,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
             int viewHeight = getHeight();
             if (!parsecAlive || parsec == null || (renderer != null && renderer.resizePending)
                     || surfaceWidth <= 0 || surfaceHeight <= 0 || viewWidth <= 0 || viewHeight <= 0) return;
-            viewportLayout.viewWidth = viewWidth;
-            viewportLayout.viewHeight = viewHeight;
-            viewportLayout.bufferWidth = surfaceWidth;
-            viewportLayout.bufferHeight = surfaceHeight;
-            viewportLayout.glViewportX = glViewportX;
-            viewportLayout.glViewportY = glViewportY;
-            viewportLayout.glViewportWidth = glViewportWidth;
-            viewportLayout.glViewportHeight = glViewportHeight;
-            viewportLayout.quarterTurns = videoQuarterTurns;
+            fillViewportLayoutLocked(viewWidth, viewHeight);
             mappedInput[0] = clientX;
             mappedInput[1] = clientY;
             VideoRotation.mapViewPointToSdk(mappedInput, viewportLayout);

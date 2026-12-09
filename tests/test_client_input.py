@@ -240,8 +240,10 @@ FIXTURES = {
             public int width, height;
             public int frameWidth, frameHeight;
             public float vpX, vpY, vpW, vpH;
-            public boolean inBounds=true;
+            public boolean inBounds=false;
+            public boolean awaitingFirstFrame=false;
             public void setHostFrame(int fw,int fh) {
+                awaitingFirstFrame=false;
                 frameWidth=fw; frameHeight=fh; updateViewport();
             }
             private void updateViewport() {
@@ -259,7 +261,9 @@ FIXTURES = {
                 android.opengl.EGLSurface surface=android.opengl.EGL14.current.get();
                 if (surface.width!=width || surface.height!=height)
                     throw new IllegalStateException("SDK viewport and EGL surface differ");
-                if (frameWidth>0 && frameHeight>0) {
+                if (awaitingFirstFrame) {
+                    android.opengl.GLES20.viewportOverride=new int[]{0,0,0,0};
+                } else if (frameWidth>0 && frameHeight>0) {
                     android.opengl.GLES20.viewportOverride=new int[]{
                         (int)Math.rint(vpX),(int)Math.rint(vpY),
                         (int)Math.rint(vpW),(int)Math.rint(vpH)};
@@ -341,14 +345,15 @@ FIXTURES = {
             static void hover(Session t,float x,float y) {
                 t.s.onGenericMotionEvent(mouse(MotionEvent.ACTION_HOVER_MOVE,x,y,0));
             }
-            static EGLSurface frame(Session t) {
+            static EGLSurface frame(Parsec p) {
                 try {
                     EGLSurface surface=EGL14.frames.poll(2,TimeUnit.SECONDS);
                     if (surface==null) throw new AssertionError("renderer did not produce a frame");
-                    equal(surface.width,t.p.width); equal(surface.height,t.p.height);
+                    equal(surface.width,p.width); equal(surface.height,p.height);
                     return surface;
                 } catch (InterruptedException e) { throw new AssertionError(e); }
             }
+            static EGLSurface frame(Session t) { return frame(t.p); }
             static Thread startRenderer(Session t) {
                 EGL14.frames.clear(); EGL14.nextFrame.drainPermits();
                 t.s.available=true; t.s.renderInit();
@@ -523,15 +528,18 @@ FIXTURES = {
                         t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,112,92));
                         equal(List.of("relative:12,-8","relative:12,-8"),t.p.events);
                     });
-                    check("rotation "+q*90+" direct tap and trackpad absolute motion stay upright",()->{
+                    check("rotation "+q*90+" direct tap and trackpad motion stay upright",()->{
                         Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q); t.p.events.clear();
                         t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,400,225));
                         t.s.onTouchEvent(event(MotionEvent.ACTION_UP,400,225));
                         equal(List.of(clicks[q],"button:1,true","button:1,false"),t.p.events);
+                        final boolean[] visible={false};
+                        t.s.setTrackpadListener((x,y,vis)->visible[0]=vis);
                         t.s.setTrackpadMode(true); t.s.setSensitivity(1); t.p.events.clear();
                         t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
                         t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,220,20));
                         equal(List.of(moves[q]),t.p.events);
+                        equal(true,visible[0]);
                     });
                     check("rotation "+q*90+" hardware two finger and middle wheel vectors stay upright",()->{
                         Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q); t.p.events.clear();
@@ -545,26 +553,68 @@ FIXTURES = {
                         equal(List.of("wheel:4,-6"),t.p.events);
                     });
                 }
-                check("OnePlus PLZ110 sideways 1080x1920 stream rotated 90 aligns cursor and clicks",()->{
+                check("OnePlus PLZ110 sideways 1080x1920 stream rotated 90 keeps white cursor aligned full height",()->{
                     Session t=new Session(2344,1080,2344,1080);
-                    t.p.setHostFrame(1080,1920);
+                    t.p.awaitingFirstFrame=true;
                     t.s.setVideoQuarterTurns(1);
+                    List<String> cursorEvents=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,visible)->cursorEvents.add(x+","+y+","+visible));
                     t.s.setTrackpadMode(true); t.s.setSensitivity(1);
                     Thread renderer=startRenderer(t);
                     try {
+                        // Frame 1: before first decoded video frame, GL_VIEWPORT is [0,0,0,0].
                         EGLSurface rotated=frame(t);
                         equal(1080,rotated.width); equal(2344,rotated.height);
-                        t.p.events.clear(); t.p.wireEvents.clear();
-                        // Desktop fills [212..2132] x [0..1080] on the 2344x1080 phone screen.
-                        // Center is (1172, 540). Swipe Left, Right, Up, Down and check host wire axes!
-                        hover(t,212,0);     // desktop top-left -> wire (0, 1), inBounds=true
-                        hover(t,2131,1079); // desktop bottom-right -> wire (1080, 1918), inBounds=true
-                        hover(t,1172,540);  // desktop center -> wire (540, 960), inBounds=true
+                        equal(false,t.p.inBounds);
+                        equal(List.of(),t.p.wireEvents);
+                        // Frame 2: first decoded 1080x1920 frame arrives -> syncs center cursor & keeps arrow visible.
+                        t.p.setHostFrame(1080,1920);
+                        cursorEvents.clear();
+                        EGL14.nextFrame.release();
+                        frame(t);
+                        equal(true,t.p.inBounds);
+                        equal(List.of("wire:540,540,in=true"),t.p.wireEvents);
+                        equal(List.of("1172.0,540.0,true"),cursorEvents);
+                        // Frame 3: steady viewport must not re-send duplicate center sync.
+                        t.p.wireEvents.clear();
+                        EGL14.nextFrame.release();
+                        frame(t);
+                        equal(List.of(),t.p.wireEvents);
+                        // Touchpad 4-direction swipes + bottom edge + tap stay 1:1 with host 0..1080 height & width.
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,308,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,308,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,884,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,884,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,230));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,230));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,1040));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,1040));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,770));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,770));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,500));
+                        equal(List.of(
+                            "wire:432,540,in=true",
+                            "wire:648,540,in=true",
+                            "wire:648,270,in=true",
+                            "wire:648,810,in=true",
+                            "wire:648,1079,in=true",
+                            "button:1,true",
+                            "button:1,false"),t.p.wireEvents);
+                        // Hardware mouse hover & direct taps map full desktop including top titlebar & bottom taskbar.
+                        t.p.wireEvents.clear();
+                        hover(t,212,0);
+                        hover(t,2131,1079);
+                        hover(t,1172,540);
                         equal(List.of(
                             "wire:0,1,in=true",
-                            "wire:1080,1918,in=true",
-                            "wire:540,960,in=true"),t.p.wireEvents);
-                        // Titlebar & taskbar direct taps must stay inBounds so SDK does not drop clicks.
+                            "wire:1080,1079,in=true",
+                            "wire:540,540,in=true"),t.p.wireEvents);
                         t.p.wireEvents.clear();
                         t.s.setTrackpadMode(false);
                         t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,1172,0));
@@ -573,31 +623,103 @@ FIXTURES = {
                         t.s.onTouchEvent(event(MotionEvent.ACTION_UP,1172,1079));
                         equal(List.of(
                             "wire:540,1,in=true","button:1,true","button:1,false",
-                            "wire:540,1918,in=true","button:1,true","button:1,false"),t.p.wireEvents);
-                        // Trackpad 4-direction swipes from center (1172, 540):
-                        t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                            "wire:540,1079,in=true","button:1,true","button:1,false"),t.p.wireEvents);
+                        // Reconnect with a fresh Parsec instance re-syncs center cursor so clicks work immediately.
+                        t.s.setTrackpadMode(true);
+                        Parsec next=new Parsec();
+                        next.setHostFrame(1080,1920);
+                        t.s.setParsec(null);
+                        t.s.setParsec(next);
+                        EGL14.nextFrame.release();
+                        frame(next);
+                        equal(true,next.inBounds);
+                        equal(List.of("wire:540,540,in=true"),next.wireEvents);
+                        next.wireEvents.clear();
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,500));
+                        equal(List.of("button:1,true","button:1,false"),next.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("dynamic 16:10 1600x2560 rotated stream maps center and corners without hardcoded resolution",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.p.setHostFrame(1600,2560);
+                    t.s.setVideoQuarterTurns(1);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
                         t.p.wireEvents.clear();
-                        // Left (-192, 0) -> wireX decreases by 108 (540->432), wireY stays 960
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,308,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,308,500));
-                        // Right (+384, 0) -> wireX increases (432->648), wireY stays 960
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,884,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,884,500));
-                        // Up (0, -270) -> wireY decreases (960->480), wireX stays 648
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,230));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,230));
-                        // Down (0, +540) -> wireY increases (480->1440), wireX stays 648
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,1040));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,1040));
+                        // EGL 1080x2344 with 1600x2560 frame -> GLViewport [0, 308, 1080, 1728], visible X=[308..2036].
+                        hover(t,308,0);
+                        hover(t,1172,540);
+                        hover(t,2035,1079);
                         equal(List.of(
-                            "wire:432,960,in=true",
-                            "wire:648,960,in=true",
-                            "wire:648,480,in=true",
-                            "wire:648,1440,in=true"),t.p.wireEvents);
+                            "wire:0,1,in=true",
+                            "wire:800,800,in=true",
+                            "wire:1600,1599,in=true"),t.p.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("pointer lock relative mode accumulates sub-pixel drags without dropping slow motion",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.s.setRelativeMouseMode(true);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1); t.p.events.clear();
+                    MotionEvent down1=event(MotionEvent.ACTION_DOWN,500f,500f); down1.time=10000;
+                    t.s.onTouchEvent(down1);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500.4f,500f));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500.8f,500f));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,501.2f,500f));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,501.6f,500f));
+                    MotionEvent up1=event(MotionEvent.ACTION_UP,501.6f,500f); up1.time=10300;
+                    t.s.onTouchEvent(up1);
+                    MotionEvent down2=event(MotionEvent.ACTION_DOWN,500f,500f); down2.time=10700;
+                    t.s.onTouchEvent(down2);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,499.6f,500f));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,499.2f,500f));
+                    MotionEvent up2=event(MotionEvent.ACTION_UP,499.2f,500f); up2.time=11000;
+                    t.s.onTouchEvent(up2);
+                    equal(List.of("relative:1,0","relative:1,0","relative:-1,0"),t.p.events);
+                });
+                check("unrotated touchpad syncs center cursor on first decoded frame",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.p.awaitingFirstFrame=true;
+                    List<String> cursorEvents=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,visible)->cursorEvents.add(x+","+y+","+visible));
+                    t.s.setTrackpadMode(true);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
+                        equal(false,t.p.inBounds);
+                        equal(List.of(),t.p.wireEvents);
+                        cursorEvents.clear();
+                        t.p.setHostFrame(1920,1080);
+                        EGL14.nextFrame.release();
+                        frame(t);
+                        equal(true,t.p.inBounds);
+                        equal(List.of("wire:960,540,in=true"),t.p.wireEvents);
+                        equal(List.of("1172.0,540.0,true"),cursorEvents);
+                        t.p.wireEvents.clear();
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,500));
+                        equal(List.of("button:1,true","button:1,false"),t.p.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("pointer lock cursor stays hidden across zoom reset and settings reapply",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.p.setHostFrame(1080,1920);
+                    t.s.setVideoQuarterTurns(1);
+                    t.s.setTrackpadMode(true);
+                    t.s.setRelativeMouseMode(true);
+                    List<Boolean> vis=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,visible)->vis.add(visible));
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
+                        t.p.wireEvents.clear(); vis.clear();
+                        t.s.resetZoom();
+                        t.s.setTrackpadMode(true);
+                        EGL14.nextFrame.release();
+                        frame(t);
+                        if (vis.contains(true)) throw new AssertionError("local cursor revived: "+vis);
+                        equal(List.of(),t.p.wireEvents);
                     } finally { stopRenderer(t,renderer); }
                 });
                 check("portrait view with 90-rotated 1080x1920 stream maps letterbox cleanly",()->{
@@ -616,8 +738,8 @@ FIXTURES = {
                         hover(t,1079,1475);
                         equal(List.of(
                             "wire:1,0,in=true",
-                            "wire:540,960,in=true",
-                            "wire:1080,1916,in=true"),t.p.wireEvents);
+                            "wire:540,540,in=true",
+                            "wire:1080,1079,in=true"),t.p.wireEvents);
                     } finally { stopRenderer(t,renderer); }
                 });
                 check("odd EGL letterbox margin stays inBounds on top and bottom edges",()->{
@@ -630,7 +752,7 @@ FIXTURES = {
                         t.p.wireEvents.clear();
                         hover(t,1172,0);
                         hover(t,1172,1079);
-                        equal(List.of("wire:540,0,in=true","wire:540,1918,in=true"),t.p.wireEvents);
+                        equal(List.of("wire:540,0,in=true","wire:540,1080,in=true"),t.p.wireEvents);
                     } finally { stopRenderer(t,renderer); }
                 });
                 check("relative mode does not revive local cursor or send absolute jumps",()->{
@@ -675,18 +797,19 @@ FIXTURES = {
                         EGL14.nextFrame.release(); EGLSurface rotated=frame(t);
                         equal(true,previous.destroyed); equal(900,rotated.width); equal(1600,rotated.height);
                         t.s.onTouchEvent(event(MotionEvent.ACTION_UP,400,225)); equal(List.of(),t.p.events);
-                        hover(t,400,225); equal(List.of("absolute:225,400"),t.p.events);
+                        hover(t,400,225); equal(List.of("absolute:225,225"),t.p.events);
                     } finally { stopRenderer(t,renderer); }
                 });
                 check("live EGL surface follows every rotation and portrait landscape resize",()->{
                     Session t=new Session(1600,900,1600,900); Thread renderer=startRenderer(t);
                     try {
                         frame(t);
+                        String[] liveClicks={"absolute:400,225","absolute:225,225","absolute:400,225","absolute:225,225"};
                         for (int q:new int[]{1,2,3,0}) {
                             t.s.setVideoQuarterTurns(q); EGL14.nextFrame.release();
                             EGLSurface surface=frame(t);
                             equal(q%2==0?1600:900,surface.width); equal(q%2==0?900:1600,surface.height);
-                            t.p.events.clear(); hover(t,400,225); equal(List.of(clicks[q]),t.p.events);
+                            t.p.events.clear(); hover(t,400,225); equal(List.of(liveClicks[q]),t.p.events);
                         }
                         t.s.layoutForTest(900,1600); t.s.resizeForTest(900,1600);
                         EGL14.nextFrame.release(); EGLSurface portrait=frame(t);
@@ -712,7 +835,9 @@ FIXTURES = {
                     t.s.setVideoQuarterTurns(1);
                     t.s.setTrackpadMode(true); t.s.setSensitivity(1);
                     List<String> overlayPositions=new java.util.ArrayList<>();
-                    t.s.setTrackpadListener((x,y,visible)->overlayPositions.add(x+","+y));
+                    t.s.setTrackpadListener((x,y,visible)->{
+                        if (visible) overlayPositions.add(x+","+y);
+                    });
                     t.s.startInputDiagnostics("diagnostic-device"); Thread renderer=startRenderer(t);
                     try {
                         frame(t);
@@ -729,7 +854,7 @@ FIXTURES = {
                         String trace=t.s.stopInputDiagnostics();
                         for (String value:List.of("diagnostic-device", "videoRotation=90", "relative=false",
                                 "delta=-192.0,0.0", "delta=192.0,0.0", "delta=0.0,-270.0", "delta=0.0,270.0",
-                                "sdk=432,1172", "sdk=540,1172", "sdk=540,692", "overlay local=980.0,540.0",
+                                "sdk=432,752", "sdk=540,752", "sdk=540,482", "overlay local=980.0,540.0",
                                 "GLViewport=[0, 212, 1080, 1920]", "surfaceTextureMatrix=")) {
                             if (!trace.contains(value)) throw new AssertionError("missing trace: "+value);
                         }
