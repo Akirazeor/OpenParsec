@@ -9,8 +9,8 @@ android {
         applicationId "com.example.parsecdemo"
         minSdkVersion 28
         targetSdkVersion 34
-        versionCode 28
-        versionName "0.2.8"
+        versionCode 34
+        versionName "0.2.14"
         externalNativeBuild {
             cmake {
                 abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'

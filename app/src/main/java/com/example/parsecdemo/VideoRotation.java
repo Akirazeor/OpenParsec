@@ -24,6 +24,10 @@ final class VideoRotation {
         int glViewportHeight;
         int quarterTurns;
         final float[] visibleRect = new float[4];
+        /** 竖屏编码流旋转 90°/270° 且目标越过 SDK {@code wireX <= frameW} 夹紧边界时为 true。 */
+        boolean overflowRight;
+        final float[] clampedDesktopPoint = new float[2];
+        final float[] overflowDelta = new float[2];
     }
 
     private VideoRotation() {}
@@ -34,6 +38,9 @@ final class VideoRotation {
      * @param point 输入 View 局部坐标 {@code [clientX, clientY]}，输出 SDK 坐标 {@code [ix, iy]}
      */
     static void mapViewPointToSdk(float[] point, ViewportLayout layout) {
+        layout.overflowRight = false;
+        layout.overflowDelta[0] = 0f;
+        layout.overflowDelta[1] = 0f;
         int turns = layout.quarterTurns & QUARTER_MASK;
         boolean hasViewport = layout.glViewportWidth > 0 && layout.glViewportHeight > 0;
         if (turns == 0 || !hasViewport) {
@@ -52,17 +59,58 @@ final class VideoRotation {
         }
         float deskU = clamp((point[0] - screenRect[0]) / screenWidth, 0f, 1f);
         float deskV = clamp((point[1] - screenRect[1]) / screenHeight, 0f, 1f);
+        layout.clampedDesktopPoint[0] = screenRect[0] + deskU * screenWidth;
+        layout.clampedDesktopPoint[1] = screenRect[1] + deskV * screenHeight;
+        boolean portraitStreamRotated = ((turns & 1) != 0) && layout.glViewportWidth < layout.glViewportHeight;
+        if (portraitStreamRotated) {
+            mapRotatedPortraitStream(point, deskU, deskV, layout);
+            return;
+        }
         int bufTop = layout.bufferHeight - (layout.glViewportY + layout.glViewportHeight);
         int rightMargin = layout.bufferWidth - (layout.glViewportX + layout.glViewportWidth);
-        // 竖屏编码流（frameW < frameH）旋转 90°/270° 为横向桌面时，主机逻辑高度对应短边 frameW；
-        // 用 glViewportWidth 作为 Y 轴跨度可在代数上消去 frameH/frameW 拉伸，适配任意分辨率。
-        boolean sideways = (turns & 1) != 0;
-        int sdkSpanY = sideways && layout.glViewportWidth < layout.glViewportHeight
-                ? layout.glViewportWidth : layout.glViewportHeight;
         point[0] = clampToSdkAxis(layout.glViewportX + deskU * layout.glViewportWidth,
                 layout.glViewportX, rightMargin, layout.glViewportWidth);
-        point[1] = clampToSdkAxis(bufTop + deskV * sdkSpanY,
+        point[1] = clampToSdkAxis(bufTop + deskV * layout.glViewportHeight,
                 bufTop, layout.glViewportY, layout.glViewportHeight);
+    }
+
+    /**
+     * 竖屏编码流（frameW < frameH）旋转 90°/270° 为横向桌面（desktopW=frameH, desktopH=frameW）时的分区映射：
+     * 左半区（rawSdkX <= vpX + vpW）直接 1:1 绝对映射；越过 SDK wireX 夹紧边界的右半区输出接缝锚点与相对溢出增量。
+     */
+    private static void mapRotatedPortraitStream(float[] point, float deskU, float deskV, ViewportLayout layout) {
+        int bufTop = layout.bufferHeight - (layout.glViewportY + layout.glViewportHeight);
+        int rightMargin = layout.bufferWidth - (layout.glViewportX + layout.glViewportWidth);
+        float rawSdkX = layout.glViewportX + deskU * layout.glViewportHeight;
+        float rawSdkY = bufTop + deskV * layout.glViewportWidth;
+        float seamSdkX = layout.glViewportX + layout.glViewportWidth;
+        point[0] = clampToSdkAxis(rawSdkX, layout.glViewportX, rightMargin, layout.glViewportWidth);
+        point[1] = clampToSdkAxis(rawSdkY, bufTop, layout.glViewportY, layout.glViewportHeight);
+        if (rawSdkX > seamSdkX) {
+            layout.overflowRight = true;
+            layout.overflowDelta[0] = rawSdkX - seamSdkX;
+            layout.overflowDelta[1] = 0f;
+        }
+    }
+
+    /** 将主机 {@code CLIENT_EVENT_CURSOR} 上报的 SDK 坐标动态反算回 View 局部坐标。 */
+    static boolean mapHostCursorToView(float[] viewPoint, int sdkX, int sdkY, ViewportLayout layout) {
+        int turns = layout.quarterTurns & QUARTER_MASK;
+        if ((turns & 1) == 0 || layout.glViewportWidth <= 0 || layout.glViewportHeight <= 0
+                || layout.glViewportWidth >= layout.glViewportHeight) {
+            return false;
+        }
+        if (sdkX <= layout.glViewportX && sdkY <= layout.glViewportY) return false;
+        float[] screenRect = layout.visibleRect;
+        computeVisibleVideoRect(screenRect, layout);
+        float screenWidth = screenRect[2] - screenRect[0];
+        float screenHeight = screenRect[3] - screenRect[1];
+        if (screenWidth <= 0f || screenHeight <= 0f) return false;
+        float deskU = clamp((sdkX - layout.glViewportX) / (float) layout.glViewportHeight, 0f, 1f);
+        float deskV = clamp((sdkY - layout.glViewportY) / (float) layout.glViewportWidth, 0f, 1f);
+        viewPoint[0] = screenRect[0] + deskU * screenWidth;
+        viewPoint[1] = screenRect[1] + deskV * screenHeight;
+        return true;
     }
 
     /** 将 OpenGL 视口经 TextureView 正向旋转矩阵映射到 View 可见区域 {@code [left, top, right, bottom]}。 */

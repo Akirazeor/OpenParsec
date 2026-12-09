@@ -48,6 +48,7 @@ public class ParsecActivity extends Activity {
     private SessionFab fab;
     private ImageButton keyboardButton;
     private ImageButton rotationButton;
+    private ScrollWheelBar scrollWheelBar;
     private EditText keyboardCapture;
     private boolean ignoreCaptureChange = false;
     private MouseButtonRow mouseButtonRow;
@@ -424,22 +425,8 @@ public class ParsecActivity extends Activity {
      *  are cleared via {@link ImeAccessoryBar#consumeArmedModifiers()}. */
     private void sendWithAccessoryModifiers(int parsecKey, boolean implicitShift) {
         int mods = imeBar != null ? imeBar.currentModifiers() : 0;
-        boolean shift = implicitShift || (mods & ImeAccessoryBar.MOD_SHIFT) != 0;
-        boolean ctrl  = (mods & ImeAccessoryBar.MOD_CTRL) != 0;
-        boolean alt   = (mods & ImeAccessoryBar.MOD_ALT)  != 0;
-        boolean meta  = (mods & ImeAccessoryBar.MOD_META) != 0;
-
-        if (ctrl)  sendKey(PK_LCTRL, true);
-        if (alt)   sendKey(PK_LALT,  true);
-        if (meta)  sendKey(PK_LGUI,  true);
-        if (shift) sendKey(PK_LSHIFT, true);
-        sendKey(parsecKey, true);
-        sendKey(parsecKey, false);
-        if (shift) sendKey(PK_LSHIFT, false);
-        if (meta)  sendKey(PK_LGUI,  false);
-        if (alt)   sendKey(PK_LALT,  false);
-        if (ctrl)  sendKey(PK_LCTRL, false);
-
+        if (implicitShift) mods |= ImeAccessoryBar.MOD_SHIFT;
+        ShortcutPresets.dispatchChord(mods, parsecKey, this::sendKey);
         if (imeBar != null) imeBar.consumeArmedModifiers();
     }
 
@@ -739,6 +726,7 @@ public class ParsecActivity extends Activity {
         buildMouseButtonRow();
         buildKeyboardCapture();
         buildKeyboardButton();
+        buildScrollWheelBar();
         buildImeAccessoryBar();
         startHealthWatchdog();
         startIoPump();
@@ -948,6 +936,28 @@ public class ParsecActivity extends Activity {
                         ? View.VISIBLE : View.GONE);
     }
 
+    private void buildScrollWheelBar() {
+        if (scrollWheelBar != null) return;
+        scrollWheelBar = new ScrollWheelBar(this, ticksY -> {
+            if (surface != null) surface.sendScrollDelta(0, ticksY);
+        });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                dp(ScrollWheelLogic.BAR_WIDTH_DP), dp(ScrollWheelLogic.BAR_PREFERRED_HEIGHT_DP),
+                Gravity.TOP | Gravity.END);
+        root.addView(scrollWheelBar, lp);
+        updateScrollWheelBar();
+    }
+
+    private void updateScrollWheelBar() {
+        if (scrollWheelBar == null) return;
+        if (settings.noOverlay()) {
+            scrollWheelBar.reset();
+            scrollWheelBar.setVisibility(View.GONE);
+            return;
+        }
+        applyCutoutToOverlayButtons();
+    }
+
     private void buildRotationButton() {
         rotationButton = new ImageButton(this);
         rotationButton.setImageResource(R.drawable.ic_screen_rotation);
@@ -993,8 +1003,17 @@ public class ParsecActivity extends Activity {
                 sendKey(parsecKey, true);
                 sendKey(parsecKey, false);
             }
+            @Override public void onShortcut(ShortcutPresets.Shortcut shortcut) {
+                Log.d("ParsecIME", "onShortcut " + shortcut.description);
+                ShortcutPresets.dispatch(shortcut, ParsecActivity.this::sendKey);
+            }
+            @Override public void onEditShortcuts() {
+                ShortcutManagerDialog.show(ParsecActivity.this, settings,
+                        ParsecActivity.this::refreshImeShortcuts);
+            }
             @Override public void onModifiersChanged(int modBitmask) { /* state only */ }
         });
+        imeBar.setShortcuts(settings.shortcuts());
         imeBar.setVisibility(View.GONE);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1027,8 +1046,7 @@ public class ParsecActivity extends Activity {
      *  not be laid out yet when the first IME-show inset arrives — reading 0
      *  would let the bar overlap the bottom of the desktop surface. */
     private int imeAccessoryHeightEstimatePx() {
-        // 36dp pill button + 6dp top padding + 6dp bottom padding = 48dp
-        return dp(48);
+        return dp(ImeAccessoryBar.HEIGHT_DP);
     }
 
     private void onImeInsetChanged(int imeBottomPx) {
@@ -1170,6 +1188,38 @@ public class ParsecActivity extends Activity {
         bottom += cutoutSafeBottomPx;
         positionSessionButton(rotationButton, true, bottom);
         positionSessionButton(keyboardButton, false, bottom);
+        positionScrollWheelBar(bottom);
+    }
+
+    private void positionScrollWheelBar(int bottom) {
+        if (scrollWheelBar == null) return;
+        if (settings.noOverlay()) {
+            scrollWheelBar.setVisibility(View.GONE);
+            return;
+        }
+        ScrollWheelLogic.BarPlacement placement = new ScrollWheelLogic.BarPlacement();
+        ScrollWheelLogic.computeBarPlacement(
+                placement,
+                root.getHeight(),
+                bottom,
+                settings.showKeyboardButton(),
+                cutoutSafeRightPx,
+                getResources().getDisplayMetrics().density);
+        if (!placement.visible) {
+            scrollWheelBar.reset();
+            scrollWheelBar.setVisibility(View.GONE);
+            return;
+        }
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) scrollWheelBar.getLayoutParams();
+        if (lp.topMargin != placement.topPx
+                || lp.height != placement.heightPx
+                || lp.rightMargin != placement.rightMarginPx) {
+            lp.topMargin = placement.topPx;
+            lp.height = placement.heightPx;
+            lp.rightMargin = placement.rightMarginPx;
+            scrollWheelBar.setLayoutParams(lp);
+        }
+        scrollWheelBar.setVisibility(View.VISIBLE);
     }
 
     private void positionSessionButton(ImageButton button, boolean left, int bottom) {
@@ -1239,13 +1289,19 @@ public class ParsecActivity extends Activity {
         if (fab != null) fab.setVisible(!settings.noOverlay());
         updateMouseButtonRow();
         updateKeyboardButton();
+        updateScrollWheelBar();
         if (rotationButton != null) {
             rotationButton.setVisibility(settings.noOverlay() ? View.GONE : View.VISIBLE);
         }
         applyCutoutToOverlayButtons();
+        refreshImeShortcuts();
         // Re-apply orientation in case user changed it from the in-session
         // settings panel.
         applyOrientationFromSettings();
+    }
+
+    private void refreshImeShortcuts() {
+        if (imeBar != null) imeBar.setShortcuts(settings.shortcuts());
     }
 
     private void openSettings() {
@@ -1429,6 +1485,7 @@ public class ParsecActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (scrollWheelBar != null) scrollWheelBar.reset();
         if (surface != null) surface.onPause();
         // Release any held physical-gamepad inputs so the host doesn't see a
         // stuck button while we're backgrounded.
@@ -1453,6 +1510,7 @@ public class ParsecActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (scrollWheelBar != null) scrollWheelBar.reset();
         stopHealthWatchdog();
         stopIoPump();
         if (surface != null) surface.shutdown();

@@ -59,6 +59,8 @@ public class Parsec {
     public native void clientPollEvents();
     /** True when the host has requested relative (pointer-lock / FPS) mouse mode. */
     public native boolean clientGetCursorRelative();
+    /** 返回最近一次主机光标事件的 SDK 坐标（高 32 位 X，低 32 位 Y）；无更新时返回 -1。 */
+    public native long clientPollCursorPosition();
     /** Packed (motorBig<<8 | motorSmall) if a new rumble is pending, else -1. */
     public native int clientPollRumble();
     /** Latest host user-data (clipboard) text, or null. Clears on read. */

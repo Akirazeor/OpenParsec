@@ -3,6 +3,8 @@ package com.example.parsecdemo;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.List;
+
 public final class Settings {
     private static final String PREFS = "openparsec_settings";
 
@@ -99,6 +101,17 @@ public final class Settings {
 
     public boolean showKeyboardButton() { return sp.getBoolean("showKeyboardButton", true); }
     public void showKeyboardButton(boolean v) { sp.edit().putBoolean("showKeyboardButton", v).apply(); }
+
+    /** 快捷组合键列表（未自定义时返回内置 Windows 常用组合键）。 */
+    public List<ShortcutPresets.Shortcut> shortcuts() {
+        return ShortcutPresets.deserialize(sp.getString("customShortcuts", null));
+    }
+    public void shortcuts(List<ShortcutPresets.Shortcut> list) {
+        sp.edit().putString("customShortcuts", ShortcutPresets.serialize(list)).apply();
+    }
+    public void resetShortcuts() {
+        sp.edit().remove("customShortcuts").apply();
+    }
 
     /** 会话默认横屏；Auto 跟随传感器，不受系统旋转锁定影响。 */
     public static final String ORIENT_AUTO      = "auto";

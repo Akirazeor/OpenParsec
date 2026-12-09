@@ -16,6 +16,9 @@
  *      clientPollEvents and read from the UI thread via the getters below.
  *      The app only ever has one active client, so module statics are fine. */
 static volatile int g_cursorRelative = 0;   // host requested relative (pointer-lock) mode
+static volatile int g_cursorPosX = 0;       // latest host cursor X in SDK coordinates
+static volatile int g_cursorPosY = 0;       // latest host cursor Y in SDK coordinates
+static volatile int g_cursorPosNew = 0;     // 1 if an unconsumed cursor position update is pending
 static volatile int g_rumbleBig = 0;        // last large-motor rumble value (0-255)
 static volatile int g_rumbleSmall = 0;      // last small-motor rumble value (0-255)
 static volatile int g_rumbleNew = 0;        // 1 if an unconsumed rumble event is pending
@@ -107,6 +110,9 @@ Java_parsec_bindings_Parsec_clientConnect(JNIEnv *env, jobject instance, jstring
 
     // Fresh session — clear any stale event state.
     g_cursorRelative = 0;
+    g_cursorPosX = 0;
+    g_cursorPosY = 0;
+    g_cursorPosNew = 0;
     g_rumbleNew = 0;
 
     ParsecStatus e = ParsecClientConnect(parsec, &cfg, (char *) cSessionID, (char *) cPeerID);
@@ -339,8 +345,12 @@ Java_parsec_bindings_Parsec_clientPollEvents(JNIEnv *env, jobject instance)
     while (ParsecClientPollEvents(parsec, 0, &evt)) {
         switch (evt.type) {
             case CLIENT_EVENT_CURSOR:
-                if (evt.cursor.cursor.modeUpdate)
+                if (evt.cursor.cursor.modeUpdate) {
                     g_cursorRelative = evt.cursor.cursor.relative ? 1 : 0;
+                    g_cursorPosX = (int) evt.cursor.cursor.positionX;
+                    g_cursorPosY = (int) evt.cursor.cursor.positionY;
+                    g_cursorPosNew = 1;
+                }
                 // We render our own cursor, so drain any image buffer to
                 // avoid leaking it.
                 if (evt.cursor.cursor.imageUpdate && evt.cursor.key) {
@@ -377,6 +387,15 @@ JNIEXPORT jboolean JNICALL
 Java_parsec_bindings_Parsec_clientGetCursorRelative(JNIEnv *env, jobject instance)
 {
     return g_cursorRelative ? JNI_TRUE : JNI_FALSE;
+}
+
+/** 返回最近一次主机 CLIENT_EVENT_CURSOR 的 SDK 坐标（高 32 位 X，低 32 位 Y）；无更新时返回 -1。 */
+JNIEXPORT jlong JNICALL
+Java_parsec_bindings_Parsec_clientPollCursorPosition(JNIEnv *env, jobject instance)
+{
+    if (!g_cursorPosNew) return -1L;
+    g_cursorPosNew = 0;
+    return (((jlong) (uint32_t) g_cursorPosX) << 32) | ((jlong) (uint32_t) g_cursorPosY);
 }
 
 /** Returns packed (big<<8 | small) rumble values if a new rumble event is

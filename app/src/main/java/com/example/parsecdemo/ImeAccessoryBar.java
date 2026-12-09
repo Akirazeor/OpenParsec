@@ -12,67 +12,86 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.List;
+
 /**
- * Sticky modifier + special-key row that attaches above the soft keyboard.
- *
- * Modifiers (Ctrl, Alt, ⊞ / Cmd, Shift) latch:
- *  - single tap → armed (one-shot, auto-releases after the next key press)
- *  - long-press → locked (stays held until tapped again)
- *
- * Special keys (Esc, Tab, arrow keys, Ins, Home, End, PgUp, PgDn, Del, F1–F12)
- * send a press+release immediately with the currently armed modifiers applied.
- *
- * Mac aliases: ⌃ Control = Ctrl, ⌥ Option = Alt, ⌘ Cmd = ⊞ (Windows/GUI key).
+ * 悬浮于软键盘上方的双行键盘辅助条：上行为可自定义/排序的快捷组合键栏，下行为修饰键与功能键栏。
  */
 public final class ImeAccessoryBar extends FrameLayout {
 
     public interface Listener {
-        /** Send press+release for {@code parsecKey} with modifier state from the bar. */
+        /** 发送单个功能键并套用当前辅助条修饰键状态。 */
         void onSpecialKey(int parsecKey);
-        /** Send a raw modifier press or release (no wrapping). Used by single-tap of
-         *  a modifier button — tap fires {@code press=true} then {@code press=false}
-         *  immediately so e.g. tapping ⊞ alone opens the Windows Start menu. */
+        /** 轻点修饰键时立即发送一次按下+释放（如单按 ⊞ 打开开始菜单）。 */
         void onModifierTap(int parsecKey);
-        /** Notify the bar's modifier state has changed (for the keyboard capture path). */
+        /** 一键发送预设或自定义快捷组合键。 */
+        void onShortcut(ShortcutPresets.Shortcut shortcut);
+        /** 打开快捷组合键自定义与排序弹窗。 */
+        void onEditShortcuts();
+        /** 修饰键锁定状态变更通知。 */
         void onModifiersChanged(int modBitmask);
     }
 
-    public static final int MOD_CTRL  = 1 << 0;
-    public static final int MOD_ALT   = 1 << 1;
-    public static final int MOD_SHIFT = 1 << 2;
-    public static final int MOD_META  = 1 << 3; // Windows / Cmd
+    public static final int MOD_CTRL  = ShortcutPresets.MOD_CTRL;
+    public static final int MOD_ALT   = ShortcutPresets.MOD_ALT;
+    public static final int MOD_SHIFT = ShortcutPresets.MOD_SHIFT;
+    public static final int MOD_META  = ShortcutPresets.MOD_META;
 
-    // Parsec keycodes for left-side modifiers
-    private static final int PK_LCTRL  = 224;
-    private static final int PK_LSHIFT = 225;
-    private static final int PK_LALT   = 226;
-    private static final int PK_LGUI   = 227;
+    private static final int DIVIDER_HEIGHT_DP  = 1;
+    private static final int KEY_PILL_HEIGHT_DP = 36;
+    private static final int KEY_ROW_PAD_V_DP   = 5;
+    private static final int KEY_INSERT_CODE    = 73;
+    private static final int KEY_F1_CODE        = 58;
+    private static final int FUNCTION_KEY_COUNT = 12;
+
+    /** 双行辅助条预估总高度（dp），供 Activity 首次收到 IME inset 时提前留白。 */
+    public static final int HEIGHT_DP =
+            ShortcutBarRow.HEIGHT_DP + DIVIDER_HEIGHT_DP + (KEY_PILL_HEIGHT_DP + KEY_ROW_PAD_V_DP * 2);
 
     private final Listener listener;
-
-    private int armed = 0;   // one-shot — cleared after next non-modifier key
-    private int locked = 0;  // stays on until tapped again (long-press)
-
-    // Buttons that visualize the modifier state
+    private final ShortcutBarRow shortcutRow;
+    private int armed = 0;
+    private int locked = 0;
     private ModButton ctrlBtn, altBtn, shiftBtn, metaBtn;
 
     public ImeAccessoryBar(Context ctx, Listener listener) {
         super(ctx);
         this.listener = listener;
-
-        // Surface-container background, no rounded corners (sits flush above IME)
         setBackgroundColor(MaterialUi.color(ctx,
                 com.google.android.material.R.attr.colorSurfaceContainerHigh));
 
-        HorizontalScrollView scroll = new HorizontalScrollView(ctx);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout container = new LinearLayout(ctx);
+        container.setOrientation(LinearLayout.VERTICAL);
 
+        shortcutRow = new ShortcutBarRow(ctx, new ShortcutBarRow.Listener() {
+            @Override public void onShortcut(ShortcutPresets.Shortcut shortcut) {
+                listener.onShortcut(shortcut);
+            }
+            @Override public void onEditShortcuts() {
+                listener.onEditShortcuts();
+            }
+        });
+        container.addView(shortcutRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        container.addView(buildRowDivider(ctx), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(DIVIDER_HEIGHT_DP)));
+        container.addView(buildKeyRow(ctx), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addView(container, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** 刷新快捷组合键按钮与顺序。 */
+    public void setShortcuts(List<ShortcutPresets.Shortcut> shortcuts) {
+        shortcutRow.setShortcuts(shortcuts);
+    }
+
+    private HorizontalScrollView buildKeyRow(Context ctx) {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        int pad = dp(6);
-        row.setPadding(pad, pad, pad, pad);
+        row.setPadding(dp(6), dp(KEY_ROW_PAD_V_DP), dp(6), dp(KEY_ROW_PAD_V_DP));
 
         ctrlBtn  = addModifier(row, "Ctrl",  MOD_CTRL);
         altBtn   = addModifier(row, "Alt",   MOD_ALT);
@@ -80,7 +99,21 @@ public final class ImeAccessoryBar extends FrameLayout {
         shiftBtn = addModifier(row, "Shift", MOD_SHIFT);
 
         addSeparator(row);
+        addSpecialActionKeys(row);
+        addSeparator(row);
 
+        for (int i = 0; i < FUNCTION_KEY_COUNT; i++) {
+            addAction(row, "F" + (i + 1), KEY_F1_CODE + i);
+        }
+
+        HorizontalScrollView scroll = new HorizontalScrollView(ctx);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroll.addView(row);
+        return scroll;
+    }
+
+    private void addSpecialActionKeys(LinearLayout row) {
         addAction(row, "Esc",  KeyMap.KEY_ESCAPE);
         addAction(row, "Tab",  KeyMap.KEY_TAB);
         addAction(row, "←",    KeyMap.KEY_LEFT);
@@ -91,27 +124,19 @@ public final class ImeAccessoryBar extends FrameLayout {
         addAction(row, "End",  KeyMap.KEY_END);
         addAction(row, "PgUp", KeyMap.KEY_PAGEUP);
         addAction(row, "PgDn", KeyMap.KEY_PAGEDOWN);
-        addAction(row, "Ins",  73 /* KEY_INSERT */);
+        addAction(row, "Ins",  KEY_INSERT_CODE);
         addAction(row, "Del",  KeyMap.KEY_DELETE);
-
-        addSeparator(row);
-
-        // Function keys F1..F12 (Parsec codes 58..69)
-        for (int i = 0; i < 12; i++) {
-            addAction(row, "F" + (i + 1), 58 + i);
-        }
-
-        scroll.addView(row);
-        addView(scroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    /** Current armed | locked modifier bitmask. */
+    private View buildRowDivider(Context ctx) {
+        View divider = new View(ctx);
+        divider.setBackgroundColor(MaterialUi.color(ctx,
+                com.google.android.material.R.attr.colorOutlineVariant));
+        return divider;
+    }
+
     public int currentModifiers() { return armed | locked; }
 
-    /** Clear all latched (armed + locked) modifier state. Intended to be
-     *  called from the activity when something external happened that may
-     *  have left the host with a stuck modifier (fold/unfold, IME reset). */
     public void clearLatchedModifiers() {
         armed = 0;
         locked = 0;
@@ -119,7 +144,6 @@ public final class ImeAccessoryBar extends FrameLayout {
         listener.onModifiersChanged(0);
     }
 
-    /** Called by ParsecActivity after a non-modifier key was sent: clears one-shot modifiers. */
     public void consumeArmedModifiers() {
         if (armed != 0) {
             armed = 0;
@@ -132,9 +156,6 @@ public final class ImeAccessoryBar extends FrameLayout {
         ModButton b = new ModButton(getContext(), label);
         final int parsecKey = parsecKeyForBit(bit);
         b.setOnClickListener(v -> {
-            // Short tap: if currently locked, unlock (release). Otherwise send a
-            // momentary press+release immediately so e.g. tapping ⊞ alone opens
-            // the Windows Start menu. Chording is done via long-press (locks).
             if ((locked & bit) != 0) {
                 locked &= ~bit;
                 refreshButtons();
@@ -144,44 +165,38 @@ public final class ImeAccessoryBar extends FrameLayout {
             }
         });
         b.setOnLongClickListener(v -> {
-            // Long press: toggle locked state for chording. Locked modifiers are
-            // applied to every action-key tap and to every char typed via the
-            // soft keyboard until the user taps the modifier again.
             locked ^= bit;
             armed &= ~bit;
             refreshButtons();
             listener.onModifiersChanged(currentModifiers());
             return true;
         });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
-        lp.leftMargin = dp(2);
-        lp.rightMargin = dp(2);
-        row.addView(b, lp);
+        addKeyPill(row, b);
         return b;
     }
 
     private static int parsecKeyForBit(int bit) {
         switch (bit) {
-            case MOD_CTRL:  return PK_LCTRL;
-            case MOD_ALT:   return PK_LALT;
-            case MOD_SHIFT: return PK_LSHIFT;
-            case MOD_META:  return PK_LGUI;
+            case MOD_CTRL:  return ShortcutPresets.PK_LCTRL;
+            case MOD_ALT:   return ShortcutPresets.PK_LALT;
+            case MOD_SHIFT: return ShortcutPresets.PK_LSHIFT;
+            case MOD_META:  return ShortcutPresets.PK_LGUI;
             default:        return 0;
         }
     }
 
     private void addAction(LinearLayout row, String label, final int parsecKey) {
         ModButton b = new ModButton(getContext(), label);
-        b.setOnClickListener(v -> {
-            listener.onSpecialKey(parsecKey);
-            // after a key press, one-shot modifiers are cleared via consumeArmedModifiers()
-        });
+        b.setOnClickListener(v -> listener.onSpecialKey(parsecKey));
+        addKeyPill(row, b);
+    }
+
+    private void addKeyPill(LinearLayout row, View pill) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(KEY_PILL_HEIGHT_DP));
         lp.leftMargin = dp(2);
         lp.rightMargin = dp(2);
-        row.addView(b, lp);
+        row.addView(pill, lp);
     }
 
     private void addSeparator(LinearLayout row) {
@@ -189,8 +204,8 @@ public final class ImeAccessoryBar extends FrameLayout {
         v.setBackgroundColor(MaterialUi.color(getContext(),
                 com.google.android.material.R.attr.colorOutlineVariant));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(24));
-        lp.leftMargin = dp(8);
-        lp.rightMargin = dp(8);
+        lp.leftMargin = dp(6);
+        lp.rightMargin = dp(6);
         row.addView(v, lp);
     }
 
@@ -205,7 +220,7 @@ public final class ImeAccessoryBar extends FrameLayout {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
-    /** Pill-shaped key with tri-state visual: off / armed / locked. */
+    /** 三态药丸按键：默认 / 单次预备 / 长按锁定。 */
     private final class ModButton extends FrameLayout {
         private final GradientDrawable bg;
         private final TextView label;
@@ -235,10 +250,6 @@ public final class ImeAccessoryBar extends FrameLayout {
             setBackground(bg);
             setClickable(true);
             setLongClickable(true);
-            // Crucially, do NOT make the button focusable in touch mode.
-            // Doing so would transfer focus away from the hidden keyboardCapture
-            // EditText, and the soft keyboard would then have no target — typed
-            // characters would disappear into the void.
             setFocusable(false);
             setFocusableInTouchMode(false);
 
@@ -248,9 +259,7 @@ public final class ImeAccessoryBar extends FrameLayout {
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             label.setGravity(Gravity.CENTER);
-            int hp = dp(14);
-            int vp = dp(6);
-            label.setPadding(hp, vp, hp, vp);
+            label.setPadding(dp(14), dp(6), dp(14), dp(6));
             addView(label, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,

@@ -101,6 +101,9 @@ public final class SettingsPanel {
         interact.addView(rowSlider(a, "Mouse Sensitivity", s.mouseSensitivity(), 0.1f, 4f, 0.1f, s::mouseSensitivity));
         addDivider(a, interact);
         interact.addView(rowSlider(a, "Scroll Sensitivity", s.scrollSensitivity(), 1f, 10f, 1f, s::scrollSensitivity));
+        addDivider(a, interact);
+        interact.addView(rowAction(a, "快捷组合键", "自定义常用组合键与显示顺序",
+                () -> ShortcutManagerDialog.show(a, s, null)));
         list.addView(interact);
 
         // Graphics
