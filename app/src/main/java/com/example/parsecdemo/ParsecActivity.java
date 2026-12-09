@@ -39,30 +39,22 @@ import java.util.List;
 import parsec.bindings.Parsec;
 
 public class ParsecActivity extends Activity {
-    /** Diagnostic: when true, overlays a visible tile grid. */
-    private static final boolean DEBUG_GRID = false;
-    /** Stealth tile grid that keeps the SurfaceView routed through the window
-     *  compositor (prevents the overlay-Views from being clipped beneath the
-     *  GL surface on hardware-overlay-capable devices). Tiles are alpha=0x01,
-     *  not visible to the eye but tracked by the compositor. */
-    private static final boolean STEALTH_GRID = true;
-    private static final int DEBUG_TILE_PX = 30;
-    private static final int DEBUG_GAP_PX = 12;
-
     private Parsec parsec;
     private ClientGLSurface surface;
     private TextView statusView;
     private View cursorView;
+    private final float[] cursorPosition = new float[2];
     private FrameLayout root;
-    private FrameLayout debugGrid;
     private SessionFab fab;
     private ImageButton keyboardButton;
+    private ImageButton rotationButton;
     private EditText keyboardCapture;
     private boolean ignoreCaptureChange = false;
     private MouseButtonRow mouseButtonRow;
     private ImeAccessoryBar imeBar;
     private int imeAccessoryHeightPx;
     private int heldButtonCount = 0; // tracks how many virtual buttons are pressed
+    private int imeBottomInset = 0;
     private FrameLayout settingsOverlay;
     private Settings settings;
     /** When the IME pushes a user-positioned mouse row out of the way, we
@@ -153,6 +145,7 @@ public class ParsecActivity extends Activity {
         root.addView(statusView, statusLp);
 
         buildSessionFab();
+        buildRotationButton();
 
         cursorView = makeCursor();
         FrameLayout.LayoutParams cursorLp = new FrameLayout.LayoutParams(
@@ -167,14 +160,11 @@ public class ParsecActivity extends Activity {
 
         setContentView(root);
         applyImmersive(); // re-apply now that root exists so insets are consumed
-
-        // React to layout changes (fold/unfold, rotation, IME). Pushes new dimensions
-        // to Parsec so the absolute mouse mapping & rendered resolution stay correct.
-        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            int w = r - l;
-            int h = b - t;
-            if (surface != null && (w != or - ol || h != ob - ot)) {
-                surface.onClientResize(w, h);
+        root.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                       oldLeft, oldTop, oldRight, oldBottom) -> {
+            // 等整页及子控件完成布局，再按新尺寸恢复输入和浮动工具栏。
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                recoverFromConfigurationChange();
             }
         });
 
@@ -199,44 +189,7 @@ public class ParsecActivity extends Activity {
             scheduleConnectRetry(1);
             return;
         }
-        if (e == parsec.PARSEC_OK) {
-            statusView.setVisibility(View.GONE);
-            surface = new ClientGLSurface(getApplicationContext());
-            surface.setParsec(parsec);
-            applySettingsToSurface();
-            surface.setTrackpadListener((x, y, visible) -> {
-                if (cursorView == null) return;
-                if (!visible) { cursorView.setVisibility(View.GONE); return; }
-                int size = cursorView.getWidth();
-                if (size == 0) size = cursorSizePx();
-                cursorView.setTranslationX(x - size / 2f);
-                cursorView.setTranslationY(y - size / 2f);
-                cursorView.setVisibility(View.VISIBLE);
-            });
-            root.addView(surface, 0, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            surface.renderInit();
-            buildMouseButtonRow();
-            buildKeyboardCapture();
-            buildKeyboardButton();
-            buildImeAccessoryBar();
-            if (DEBUG_GRID) {
-                root.post(() -> {
-                    debugGrid = DebugGrid.install(this, root, DEBUG_TILE_PX, DEBUG_GAP_PX);
-                });
-            } else if (STEALTH_GRID) {
-                root.post(() -> {
-                    // 4 invisible corner anchors keep the SurfaceView routed
-                    // through the window compositor so overlay views render on top.
-                    debugGrid = DebugGrid.installCornerAnchors(this, root);
-                });
-            }
-            startHealthWatchdog();
-            startIoPump();
-        } else {
-            statusView.setText("clientConnect failed (code " + e + ")");
-            Toast.makeText(this, "Connect failed: " + e, Toast.LENGTH_LONG).show();
-        }
+        setupAfterConnect();
     }
 
     private void buildSessionFab() {
@@ -253,6 +206,10 @@ public class ParsecActivity extends Activity {
                     updateMouseButtonRow();
                     rebuildSessionFab();
                 }));
+        items.add(new SessionFab.Item("视频旋转：" + settings.videoQuarterTurns() * 90 + "°", this::rotateVideo));
+        items.add(new SessionFab.Item(
+                surface != null && surface.isInputDiagnosticsRunning() ? "复制输入诊断" : "开始输入诊断",
+                this::toggleInputDiagnostics));
         // Ctrl+Alt+Del — buried in the menu so it isn't fired by accident
         items.add(new SessionFab.Item("Ctrl+Alt+Del", this::sendCtrlAltDel));
         items.add(new SessionFab.Item(
@@ -277,6 +234,35 @@ public class ParsecActivity extends Activity {
 
         fab = new SessionFab(this, root, items);
         fab.setVisible(!settings.noOverlay());
+    }
+
+    private void toggleInputDiagnostics() {
+        if (surface == null) return;
+        if (surface.isInputDiagnosticsRunning()) {
+            String report = surface.stopInputDiagnostics();
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("OpenParsec input diagnostics", report));
+            Toast.makeText(this, "输入诊断已复制，请粘贴到问题反馈中", Toast.LENGTH_LONG).show();
+        } else {
+            surface.startInputDiagnostics("OpenParsec " + BuildConfig.VERSION_NAME
+                    + "\ndevice=" + Build.MANUFACTURER + " " + Build.MODEL
+                    + ", Android=" + Build.VERSION.RELEASE
+                    + ", displayRotation=" + getWindowManager().getDefaultDisplay().getRotation()
+                    + "\nviewMatrix=" + surface.getMatrix().toShortString());
+            Toast.makeText(this, "请依次向左、右、上、下滑动，再从菜单复制输入诊断", Toast.LENGTH_LONG).show();
+        }
+        rebuildSessionFab();
+    }
+
+    private void updateCursorPosition(float x, float y, boolean visible) {
+        if (cursorView == null || surface == null) return;
+        if (!visible) { cursorView.setVisibility(View.GONE); return; }
+        float hotspot = cursorView.getLayoutParams().width / 24f;
+        cursorPosition[0] = x;
+        cursorPosition[1] = y;
+        surface.getMatrix().mapPoints(cursorPosition);
+        cursorView.setTranslationX(surface.getLeft() + cursorPosition[0] - hotspot);
+        cursorView.setTranslationY(surface.getTop() + cursorPosition[1] - hotspot);
+        cursorView.setVisibility(View.VISIBLE);
     }
 
     private void buildMouseButtonRow() {
@@ -310,6 +296,12 @@ public class ParsecActivity extends Activity {
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         lp.bottomMargin = dp(16);
         root.addView(mouseButtonRow, lp);
+        mouseButtonRow.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                                  oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                applyCutoutToOverlayButtons();
+            }
+        });
         // Restore previously-saved drag position once the row has been measured.
         mouseButtonRow.post(this::applyMouseRowSavedPosition);
         updateMouseButtonRow();
@@ -332,6 +324,7 @@ public class ParsecActivity extends Activity {
         // Show only in touchpad mode; in direct mode the user taps the screen directly.
         mouseButtonRow.setVisibility(settings.isTouchpadMode() && !settings.noOverlay()
                 ? View.VISIBLE : View.GONE);
+        applyCutoutToOverlayButtons();
     }
 
     private void rebuildSessionFab() {
@@ -739,15 +732,7 @@ public class ParsecActivity extends Activity {
         surface = new ClientGLSurface(getApplicationContext());
         surface.setParsec(parsec);
         applySettingsToSurface();
-        surface.setTrackpadListener((x, y, visible) -> {
-            if (cursorView == null) return;
-            if (!visible) { cursorView.setVisibility(View.GONE); return; }
-            int size = cursorView.getWidth();
-            if (size == 0) size = cursorSizePx();
-            cursorView.setTranslationX(x - size / 2f);
-            cursorView.setTranslationY(y - size / 2f);
-            cursorView.setVisibility(View.VISIBLE);
-        });
+        surface.setTrackpadListener(this::updateCursorPosition);
         root.addView(surface, 0, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         surface.renderInit();
@@ -755,9 +740,6 @@ public class ParsecActivity extends Activity {
         buildKeyboardCapture();
         buildKeyboardButton();
         buildImeAccessoryBar();
-        if (STEALTH_GRID) {
-            root.post(() -> debugGrid = DebugGrid.installCornerAnchors(this, root));
-        }
         startHealthWatchdog();
         startIoPump();
     }
@@ -813,9 +795,7 @@ public class ParsecActivity extends Activity {
                     }
                     return;
                 }
-                // Success — attach the new Parsec to the existing GL surface
-                // and push current dimensions so the host frame fits the
-                // viewport without waiting for an onSurfaceChanged.
+                // SDK 尺寸由 Surface 在重新绑定时恢复，不能使用可能包含键盘区域的 root 尺寸。
                 reconnectBackoffMs = 0L;
                 consecutiveFailureTicks = 0;
                 parsec = p;
@@ -823,24 +803,13 @@ public class ParsecActivity extends Activity {
                     // Defensive: rebuild the surface only if it's truly gone
                     // (e.g. shutdown raced an early activity teardown).
                     surface = new ClientGLSurface(getApplicationContext());
-                    surface.setTrackpadListener((x, y, visible) -> {
-                        if (cursorView == null) return;
-                        if (!visible) { cursorView.setVisibility(View.GONE); return; }
-                        int size = cursorView.getWidth();
-                        if (size == 0) size = cursorSizePx();
-                        cursorView.setTranslationX(x - size / 2f);
-                        cursorView.setTranslationY(y - size / 2f);
-                        cursorView.setVisibility(View.VISIBLE);
-                    });
+                    surface.setTrackpadListener(this::updateCursorPosition);
                     root.addView(surface, 0, new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                     surface.renderInit();
                 }
                 surface.setParsec(parsec);
                 applySettingsToSurface();
-                int w = root.getWidth();
-                int h = root.getHeight();
-                if (w > 0 && h > 0) parsec.clientSetDimensions(w, h);
                 statusView.setVisibility(View.GONE);
                 scheduleNextHealthCheck();
                 startIoPump();
@@ -964,7 +933,7 @@ public class ParsecActivity extends Activity {
         keyboardButton.setBackground(bg);
         keyboardButton.setOnClickListener(v -> toggleKeyboard());
 
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(44), dp(44),
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(48), dp(48),
                 Gravity.BOTTOM | Gravity.END);
         lp.bottomMargin = dp(16);
         lp.rightMargin = dp(16);
@@ -977,6 +946,35 @@ public class ParsecActivity extends Activity {
         keyboardButton.setVisibility(
                 settings.showKeyboardButton() && !settings.noOverlay()
                         ? View.VISIBLE : View.GONE);
+    }
+
+    private void buildRotationButton() {
+        rotationButton = new ImageButton(this);
+        rotationButton.setImageResource(R.drawable.ic_screen_rotation);
+        rotationButton.setContentDescription("顺时针旋转画面 90 度");
+        rotationButton.setImageTintList(ColorStateList.valueOf(MaterialUi.color(this,
+                com.google.android.material.R.attr.colorOnPrimaryContainer)));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(MaterialUi.color(this,
+                com.google.android.material.R.attr.colorPrimaryContainer));
+        rotationButton.setBackground(bg);
+        rotationButton.setOnClickListener(v -> rotateVideo());
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(48), dp(48),
+                Gravity.BOTTOM | Gravity.START);
+        lp.leftMargin = dp(16);
+        lp.bottomMargin = dp(16);
+        root.addView(rotationButton, lp);
+        rotationButton.setVisibility(settings.noOverlay() ? View.GONE : View.VISIBLE);
+    }
+
+    private void rotateVideo() {
+        settings.videoQuarterTurns(settings.videoQuarterTurns() + 1);
+        if (surface != null) {
+            surface.resetZoom();
+            surface.setVideoQuarterTurns(settings.videoQuarterTurns());
+        }
+        rebuildSessionFab();
     }
 
     /** Accessory bar that floats above the soft keyboard with Ctrl/Alt/⊞/Shift
@@ -1034,6 +1032,7 @@ public class ParsecActivity extends Activity {
     }
 
     private void onImeInsetChanged(int imeBottomPx) {
+        imeBottomInset = imeBottomPx;
         boolean imeVisible = imeBottomPx > 0;
         int barH = imeAccessoryHeightEstimatePx();
 
@@ -1071,14 +1070,8 @@ public class ParsecActivity extends Activity {
             }
         }
 
-        // Lift the keyboard FAB above the accessory bar when the keyboard is
-        // open.
         int liftBy = imeVisible ? imeBottomPx + barH + dp(8) : dp(16);
-        if (keyboardButton != null) {
-            FrameLayout.LayoutParams klp = (FrameLayout.LayoutParams) keyboardButton.getLayoutParams();
-            klp.bottomMargin = liftBy;
-            keyboardButton.setLayoutParams(klp);
-        }
+        applyCutoutToOverlayButtons();
 
         // Mouse-button row: two modes.
         //  • Default (never dragged) — adjust its bottomMargin so it rides
@@ -1166,32 +1159,40 @@ public class ParsecActivity extends Activity {
         applyCutoutToOverlayButtons();
     }
 
-    /** Add the current cutout insets to each overlay button's edge margins so
-     *  they stay clear of the punch-out without affecting the GL surface. */
+    /** 浮动按钮避开刘海、键盘和窄屏下的鼠标按键栏，不改变视频 Surface。 */
     private void applyCutoutToOverlayButtons() {
-        if (keyboardButton != null) {
-            FrameLayout.LayoutParams klp = (FrameLayout.LayoutParams) keyboardButton.getLayoutParams();
-            klp.rightMargin = dp(16) + cutoutSafeRightPx;
-            keyboardButton.setLayoutParams(klp);
+        int bottom = imeBottomInset > 0
+                ? imeBottomInset + imeAccessoryHeightEstimatePx() + dp(8) : dp(16);
+        if (mouseButtonRow != null && mouseButtonRow.getVisibility() == View.VISIBLE
+                && root.getWidth() < mouseButtonRow.getWidth() + dp(128)) {
+            bottom += mouseButtonRow.getHeight() + dp(8);
         }
-        // FAB drag bounds and mouse-button row are updated in their own paths;
-        // the FAB uses raw setX/setY so it just needs the right viewport size,
-        // which the layout listener already provides.
+        bottom += cutoutSafeBottomPx;
+        positionSessionButton(rotationButton, true, bottom);
+        positionSessionButton(keyboardButton, false, bottom);
+    }
+
+    private void positionSessionButton(ImageButton button, boolean left, int bottom) {
+        if (button == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) button.getLayoutParams();
+        int edge = dp(16) + (left ? cutoutSafeLeftPx : cutoutSafeRightPx);
+        if (lp.bottomMargin == bottom && (left ? lp.leftMargin : lp.rightMargin) == edge) return;
+        lp.bottomMargin = bottom;
+        if (left) lp.leftMargin = edge;
+        else lp.rightMargin = edge;
+        button.setLayoutParams(lp);
     }
 
     private View makeCursor() {
         View v = new View(this);
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        g.setColor(0x80FFFFFF);
-        g.setStroke(dp(2), getResources().getColor(R.color.opAccent));
-        v.setBackground(g);
+        v.setBackgroundResource(R.drawable.ic_mouse_pointer);
+        v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         return v;
     }
 
     private int cursorSizePx() {
-        // dp(18) baseline, scaled by user cursorScale setting (default 1.0)
-        return Math.max(dp(8), Math.round(dp(18) * settings.cursorScale()));
+        // 箭头尖端位于图形坐标 (1, 1)，热点随用户设置等比缩放。
+        return Math.max(dp(12), Math.round(dp(24) * settings.cursorScale()));
     }
 
     /** Apply the user's orientation preference (auto / landscape / portrait)
@@ -1205,7 +1206,7 @@ public class ParsecActivity extends Activity {
             case Settings.ORIENT_PORTRAIT:
                 orient = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT; break;
             default:
-                orient = ActivityInfo.SCREEN_ORIENTATION_FULL_USER; break;
+                orient = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR; break;
         }
         setRequestedOrientation(orient);
     }
@@ -1223,10 +1224,10 @@ public class ParsecActivity extends Activity {
 
     private void applySettingsToSurface() {
         if (surface == null) return;
+        surface.setVideoQuarterTurns(settings.videoQuarterTurns());
         surface.setTrackpadMode(settings.isTouchpadMode());
         surface.setSensitivity(settings.mouseSensitivity());
         surface.setScrollSensitivity(settings.scrollSensitivity());
-        surface.setHostDimensions(settings.hostWidth(), settings.hostHeight());
         if (cursorView != null) {
             int sz = cursorSizePx();
             ViewGroup.LayoutParams lp = cursorView.getLayoutParams();
@@ -1238,6 +1239,10 @@ public class ParsecActivity extends Activity {
         if (fab != null) fab.setVisible(!settings.noOverlay());
         updateMouseButtonRow();
         updateKeyboardButton();
+        if (rotationButton != null) {
+            rotationButton.setVisibility(settings.noOverlay() ? View.GONE : View.VISIBLE);
+        }
+        applyCutoutToOverlayButtons();
         // Re-apply orientation in case user changed it from the in-session
         // settings panel.
         applyOrientationFromSettings();
@@ -1343,11 +1348,14 @@ public class ParsecActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (surface != null) {
+            surface.resetTouchState();
+            surface.resetZoom();
+        }
         applyImmersive();
-        // A fold/unfold can drop touch events mid-gesture and shrinks/expands
-        // the viewport, which can leave overlays offscreen and host input
-        // state stuck. Re-fit everything once the new layout pass has run.
-        root.post(this::recoverFromConfigurationChange);
+        if (fab != null) fab.hideMenu();
+        // 新尺寸由布局回调处理，不能在配置回调中继续使用旧的竖屏边界。
+        root.requestLayout();
     }
 
     /** Run after a fold/unfold (or other config change) once the layout pass
@@ -1371,6 +1379,8 @@ public class ParsecActivity extends Activity {
         // the matching release events if the gesture was interrupted by fold.
         if (imeBar != null) imeBar.clearLatchedModifiers();
         heldButtonCount = 0;
+        if (fab != null) fab.resetPosition();
+        onImeInsetChanged(imeBottomInset);
         // Re-clamp user-positioned mouse-button row so it can't drift offscreen.
         reclampMouseRow();
         // After the next layout pass, reset touch state & cursor against the

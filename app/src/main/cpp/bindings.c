@@ -148,6 +148,13 @@ Java_parsec_bindings_Parsec_clientGLRenderFrame(JNIEnv *env, jobject instance)
     ParsecClientGLRenderFrame(parsec, 0);
 }
 
+JNIEXPORT void JNICALL
+Java_parsec_bindings_Parsec_clientGLDestroy(JNIEnv *env, jobject instance)
+{
+    Parsec *parsec = getPointer(env, instance, "parsec");
+    if (parsec) ParsecClientGLDestroy(parsec);
+}
+
 JNIEXPORT jint JNICALL
 Java_parsec_bindings_Parsec_clientSendMouseMotion(JNIEnv *env, jobject instance,
     jboolean relative, jint x, jint y)

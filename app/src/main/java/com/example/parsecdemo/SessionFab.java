@@ -18,13 +18,7 @@ import com.google.android.material.card.MaterialCardView;
 
 import java.util.List;
 
-/**
- * Draggable in-session settings button. Built from the same primitives as
- * the {@link DebugGrid} tiles — a plain {@link FrameLayout} with a solid
- * {@link GradientDrawable} background — to guarantee it renders in the same
- * compositing layer as every other view and never clips against the
- * GLSurfaceView.
- */
+/** 会话内可拖动的设置按钮及浮动菜单。 */
 public final class SessionFab {
 
     public interface MenuItemAction { void run(); }
@@ -62,8 +56,6 @@ public final class SessionFab {
         this.root = root;
         this.items = items;
 
-        // Plain FrameLayout with an oval background — same primitives the
-        // DebugGrid uses, which renders correctly at every screen position.
         FrameLayout container = new FrameLayout(activity);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
@@ -228,8 +220,6 @@ public final class SessionFab {
             list.addView(t, ilp);
         }
 
-        // Wrap the list in a plain FrameLayout with a rounded background to
-        // match the rendering primitives used by the FAB and DebugGrid.
         FrameLayout menuContainer = new FrameLayout(activity);
         GradientDrawable menuBg = new GradientDrawable();
         menuBg.setShape(GradientDrawable.RECTANGLE);
@@ -237,8 +227,13 @@ public final class SessionFab {
                 com.google.android.material.R.attr.colorSurfaceContainerHigh));
         menuBg.setCornerRadius(dp(20));
         menuContainer.setBackground(menuBg);
-        menuContainer.addView(list, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        android.widget.ScrollView scroller = new android.widget.ScrollView(activity);
+        scroller.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        list.measure(View.MeasureSpec.makeMeasureSpec(Math.max(1, root.getWidth() - dp(24)),
+                View.MeasureSpec.AT_MOST), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        menuContainer.addView(scroller, new FrameLayout.LayoutParams(list.getMeasuredWidth(),
+                Math.min(list.getMeasuredHeight(), Math.max(1, root.getHeight() - dp(24)))));
         menu = menuContainer;
         root.addView(menu, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));

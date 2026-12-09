@@ -31,6 +31,7 @@ public class Parsec {
     public native void clientDestroy();
     public native void clientSetDimensions(int x, int y);
     public native void clientGLRenderFrame();
+    public native void clientGLDestroy();
     public native int clientSendMouseMotion(boolean relative, int x, int y);
     public native int clientSendMouseButton(int button, boolean pressed);
     public native int clientSendMouseWheel(int x, int y);

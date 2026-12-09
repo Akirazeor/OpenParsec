@@ -100,16 +100,16 @@ public final class Settings {
     public boolean showKeyboardButton() { return sp.getBoolean("showKeyboardButton", true); }
     public void showKeyboardButton(boolean v) { sp.edit().putBoolean("showKeyboardButton", v).apply(); }
 
-    /** Orientation policy.
-     *  - "auto"      : follow device sensor (RustDesk default — both work)
-     *  - "landscape" : force sensorLandscape
-     *  - "portrait"  : force sensorPortrait
-     */
+    /** 会话默认横屏；Auto 跟随传感器，不受系统旋转锁定影响。 */
     public static final String ORIENT_AUTO      = "auto";
     public static final String ORIENT_LANDSCAPE = "landscape";
     public static final String ORIENT_PORTRAIT  = "portrait";
-    public String orientation() { return sp.getString("orientation", ORIENT_AUTO); }
+    public String orientation() { return sp.getString("orientation", ORIENT_LANDSCAPE); }
     public void orientation(String v) { sp.edit().putString("orientation", v).apply(); }
+
+    /** 视频独立于 Activity 方向，按顺时针四分之一圈保存。 */
+    public int videoQuarterTurns() { return sp.getInt("videoQuarterTurns", 0) & 3; }
+    public void videoQuarterTurns(int v) { sp.edit().putInt("videoQuarterTurns", v & 3).apply(); }
 
     public String rightClickPosition() { return sp.getString("rightClickPosition", RIGHTCLICK_FIRST); }
     public void rightClickPosition(String v) { sp.edit().putString("rightClickPosition", v).apply(); }

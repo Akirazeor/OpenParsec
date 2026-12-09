@@ -1,0 +1,806 @@
+"""无 Android SDK 的输入回归：编译真实视频 View 和旋转数学，记录鼠标消息。
+
+运行：python tests/test_client_input.py
+验证四个旋转方向、纹理矩阵和 Java 事件；不模拟 Android 合成器或原生 SDK 渲染。
+"""
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import textwrap
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SURFACE = ROOT / "app/src/main/java/com/example/parsecdemo/ClientGLSurface.java"
+ACTIVITY = ROOT / "app/src/main/java/com/example/parsecdemo/ParsecActivity.java"
+
+FIXTURES = {
+    "android/content/Context.java": "package android.content; public class Context {}",
+    "android/view/InputDevice.java": """
+        package android.view;
+        public class InputDevice {
+            public static final int SOURCE_MOUSE = 0x2002;
+            public static final int SOURCE_MOUSE_RELATIVE = 0x20004;
+        }
+    """,
+    "android/view/MotionEvent.java": """
+        package android.view;
+        public class MotionEvent {
+            public static final int ACTION_DOWN=0, ACTION_UP=1, ACTION_MOVE=2,
+                ACTION_CANCEL=3, ACTION_POINTER_DOWN=5, ACTION_POINTER_UP=6,
+                ACTION_HOVER_MOVE=7, ACTION_SCROLL=8, ACTION_HOVER_ENTER=9,
+                ACTION_HOVER_EXIT=10, BUTTON_PRIMARY=1, BUTTON_SECONDARY=2,
+                BUTTON_TERTIARY=4, AXIS_VSCROLL=9, AXIS_HSCROLL=10;
+            public int action, source, buttons, index;
+            public long time=10000;
+            public float verticalScroll, horizontalScroll;
+            public float[] xs, ys;
+            public MotionEvent(int action, float[] xs, float[] ys) {
+                this.action=action; this.xs=xs; this.ys=ys;
+            }
+            public int getActionMasked() { return action; }
+            public int getActionIndex() { return index; }
+            public int getPointerCount() { return xs.length; }
+            public int getSource() { return source; }
+            public int getButtonState() { return buttons; }
+            public long getEventTime() { return time; }
+            public float getX() { return getX(0); }
+            public float getY() { return getY(0); }
+            public float getRawX() { return getX(); }
+            public float getRawY() { return getY(); }
+            public float getX(int i) { return xs[i]; }
+            public float getY(int i) { return ys[i]; }
+            public float getAxisValue(int axis) {
+                return axis == AXIS_VSCROLL ? verticalScroll : horizontalScroll;
+            }
+        }
+    """,
+    "android/view/ScaleGestureDetector.java": """
+        package android.view;
+        import android.content.Context;
+        public class ScaleGestureDetector {
+            public static class SimpleOnScaleGestureListener {
+                public boolean onScaleBegin(ScaleGestureDetector d) { return true; }
+                public boolean onScale(ScaleGestureDetector d) { return true; }
+                public void onScaleEnd(ScaleGestureDetector d) {}
+            }
+            public ScaleGestureDetector(Context c, SimpleOnScaleGestureListener l) {}
+            public boolean onTouchEvent(MotionEvent e) { return false; }
+            public float getScaleFactor() { return 1; }
+            public float getFocusX() { return 0; }
+            public float getFocusY() { return 0; }
+        }
+    """,
+    "android/graphics/Matrix.java": """
+        package android.graphics;
+        public class Matrix {
+            public final float[] values=new float[9];
+            public void setValues(float[] v) { System.arraycopy(v,0,values,0,9); }
+        }
+    """,
+    "android/graphics/SurfaceTexture.java": """
+        package android.graphics;
+        public class SurfaceTexture {
+            public int width,height;
+            public void setDefaultBufferSize(int w,int h) { width=w; height=h; }
+            public void getTransformMatrix(float[] matrix) {
+                matrix[0]=matrix[5]=matrix[10]=matrix[15]=1;
+            }
+            public void release() {}
+        }
+    """,
+    "android/util/Log.java": """
+        package android.util;
+        public class Log {
+            public static int e(String t,String m,Throwable e) { return 0; }
+            public static int i(String t,String m) { return 0; }
+        }
+    """,
+    "android/widget/Toast.java": """
+        package android.widget;
+        import android.content.Context;
+        public class Toast {
+            public static final int LENGTH_LONG=1;
+            public static Toast makeText(Context c,String s,int n) { return new Toast(); }
+            public void show() {}
+        }
+    """,
+    "android/opengl/EGL14.java": """
+        package android.opengl;
+        public class EGL14 {
+            public static final int EGL_DEFAULT_DISPLAY=0,EGL_RENDERABLE_TYPE=1,
+                EGL_OPENGL_ES2_BIT=4,EGL_SURFACE_TYPE=2,EGL_WINDOW_BIT=4,EGL_RED_SIZE=3,
+                EGL_GREEN_SIZE=4,EGL_BLUE_SIZE=5,EGL_ALPHA_SIZE=6,EGL_NONE=12344,
+                EGL_CONTEXT_CLIENT_VERSION=7;
+            public static final int EGL_WIDTH=12375,EGL_HEIGHT=12374;
+            public static final ThreadLocal<EGLSurface> current=new ThreadLocal<>();
+            public static final java.util.concurrent.BlockingQueue<EGLSurface> frames=
+                new java.util.concurrent.LinkedBlockingQueue<>();
+            public static final java.util.concurrent.Semaphore nextFrame=new java.util.concurrent.Semaphore(0);
+            public static int widthAdjustment,heightAdjustment;
+            public static final EGLDisplay EGL_NO_DISPLAY=new EGLDisplay();
+            public static final EGLContext EGL_NO_CONTEXT=new EGLContext();
+            public static final EGLSurface EGL_NO_SURFACE=new EGLSurface();
+            public static EGLDisplay eglGetDisplay(int d) { return new EGLDisplay(); }
+            public static boolean eglInitialize(EGLDisplay d,int[] a,int b,int[] c,int e) { return true; }
+            public static boolean eglChooseConfig(EGLDisplay d,int[] a,int b,EGLConfig[] c,
+                    int e,int f,int[] n,int g) { c[0]=new EGLConfig(); n[0]=1; return true; }
+            public static EGLContext eglCreateContext(EGLDisplay d,EGLConfig c,EGLContext s,
+                    int[] a,int o) { return new EGLContext(); }
+            public static EGLSurface eglCreateWindowSurface(EGLDisplay d,EGLConfig c,Object t,
+                    int[] a,int o) {
+                android.graphics.SurfaceTexture texture=(android.graphics.SurfaceTexture)t;
+                EGLSurface surface=new EGLSurface();
+                surface.width=texture.width+widthAdjustment;
+                surface.height=texture.height+heightAdjustment;
+                return surface;
+            }
+            public static boolean eglMakeCurrent(EGLDisplay d,EGLSurface a,EGLSurface b,EGLContext c) {
+                current.set(a); return true;
+            }
+            public static boolean eglSwapInterval(EGLDisplay d,int n) { return true; }
+            public static boolean eglQuerySurface(EGLDisplay d,EGLSurface s,int attribute,int[] out,int offset) {
+                out[offset]=attribute==EGL_WIDTH?s.width:s.height; return true;
+            }
+            public static boolean eglSwapBuffers(EGLDisplay d,EGLSurface s) {
+                frames.add(s);
+                nextFrame.acquireUninterruptibly();
+                return true;
+            }
+            public static boolean eglDestroySurface(EGLDisplay d,EGLSurface s) { s.destroyed=true; return true; }
+            public static boolean eglDestroyContext(EGLDisplay d,EGLContext c) { return true; }
+            public static boolean eglTerminate(EGLDisplay d) { return true; }
+            public static boolean eglReleaseThread() { return true; }
+            public static int eglGetError() { return 0; }
+        }
+    """,
+    "android/opengl/EGLSurface.java": """
+        package android.opengl;
+        public class EGLSurface { public int width,height; public boolean destroyed; }
+    """,
+    "android/opengl/GLES20.java": """
+        package android.opengl;
+        public class GLES20 {
+            public static final int GL_COLOR_BUFFER_BIT=16384;
+            public static final int GL_VIEWPORT=2978;
+            public static int[] viewportOverride;
+            public static void glGetIntegerv(int name,int[] values,int offset) {
+                if (viewportOverride!=null) {
+                    System.arraycopy(viewportOverride,0,values,offset,4);
+                    return;
+                }
+                EGLSurface surface=EGL14.current.get();
+                values[offset]=0; values[offset+1]=0;
+                values[offset+2]=surface.width; values[offset+3]=surface.height;
+            }
+            public static void glClearColor(float r,float g,float b,float a) {}
+            public static void glClear(int bits) {}
+        }
+    """,
+    "android/view/TextureView.java": """
+        package android.view;
+        import android.content.Context;
+        import android.graphics.Matrix;
+        import android.graphics.SurfaceTexture;
+        import java.util.ArrayList;
+        import java.util.List;
+        public class TextureView {
+            public interface SurfaceTextureListener {
+                void onSurfaceTextureAvailable(SurfaceTexture t,int w,int h);
+                void onSurfaceTextureSizeChanged(SurfaceTexture t,int w,int h);
+                boolean onSurfaceTextureDestroyed(SurfaceTexture t);
+                void onSurfaceTextureUpdated(SurfaceTexture t);
+            }
+            private int width,height;
+            private final Context context;
+            private final SurfaceTexture texture=new SurfaceTexture();
+            private SurfaceTextureListener listener;
+            private Matrix matrix;
+            private final List<Runnable> delayed = new ArrayList<>();
+            public boolean available;
+            public TextureView(Context c) { context=c; }
+            public Context getContext() { return context; }
+            public int getWidth() { return width; }
+            public int getHeight() { return height; }
+            public void layoutForTest(int w,int h) { width=w; height=h; }
+            public void resizeForTest(int w,int h) { listener.onSurfaceTextureSizeChanged(texture,w,h); }
+            public float[] textureMatrixForTest() { return matrix.values.clone(); }
+            public void flushDelayedForTest() {
+                List<Runnable> copy = new ArrayList<>(delayed);
+                delayed.clear();
+                for (Runnable r : copy) r.run();
+            }
+            public boolean post(Runnable r) { r.run(); return true; }
+            public boolean postDelayed(Runnable r,long ms) { delayed.add(r); return true; }
+            public boolean removeCallbacks(Runnable r) { return delayed.remove(r); }
+            public boolean onTouchEvent(MotionEvent e) { return false; }
+            public boolean onGenericMotionEvent(MotionEvent e) { return false; }
+            public void setSurfaceTextureListener(SurfaceTextureListener l) { listener=l; }
+            public SurfaceTexture getSurfaceTexture() { return texture; }
+            public boolean isAvailable() { return available; }
+            public void setTransform(Matrix m) { matrix=m; }
+            public void setPivotX(float v) {}
+            public void setPivotY(float v) {}
+            public void setScaleX(float v) {}
+            public void setScaleY(float v) {}
+            public void setTranslationX(float v) {}
+            public void setTranslationY(float v) {}
+        }
+    """,
+    "parsec/bindings/Parsec.java": """
+        package parsec.bindings;
+        import java.util.ArrayList;
+        import java.util.List;
+        public class Parsec {
+            public final int MOUSE_L=1;
+            public final List<String> events=new ArrayList<>();
+            public final List<String> wireEvents=new ArrayList<>();
+            public int width, height;
+            public int frameWidth, frameHeight;
+            public float vpX, vpY, vpW, vpH;
+            public boolean inBounds=true;
+            public void setHostFrame(int fw,int fh) {
+                frameWidth=fw; frameHeight=fh; updateViewport();
+            }
+            private void updateViewport() {
+                if (frameWidth<=0 || frameHeight<=0 || width<=0 || height<=0) {
+                    vpX=0; vpY=0; vpW=width; vpH=height; return;
+                }
+                float scale=Math.min((float)width/frameWidth,(float)height/frameHeight);
+                vpW=frameWidth*scale; vpH=frameHeight*scale;
+                vpX=(width-vpW)*0.5f; vpY=(height-vpH)*0.5f;
+            }
+            public void clientSetDimensions(int w,int h) { width=w; height=h; updateViewport(); }
+            public void clientPollAudio() {}
+            public void clientPollEvents() {}
+            public void clientGLRenderFrame() {
+                android.opengl.EGLSurface surface=android.opengl.EGL14.current.get();
+                if (surface.width!=width || surface.height!=height)
+                    throw new IllegalStateException("SDK viewport and EGL surface differ");
+                if (frameWidth>0 && frameHeight>0) {
+                    android.opengl.GLES20.viewportOverride=new int[]{
+                        (int)Math.rint(vpX),(int)Math.rint(vpY),
+                        (int)Math.rint(vpW),(int)Math.rint(vpH)};
+                } else {
+                    android.opengl.GLES20.viewportOverride=null;
+                }
+            }
+            public void clientGLDestroy() {}
+            public int clientSendMouseMotion(boolean relative,int x,int y) {
+                events.add((relative ? "relative:" : "absolute:")+x+","+y);
+                if (relative) {
+                    wireEvents.add("relative:"+x+","+y);
+                } else if (frameWidth>0 && frameHeight>0) {
+                    inBounds = x>=vpX && y>=vpY && x<vpX+vpW && y<vpY+vpH;
+                    int wx=(int)Math.rint((x-Math.abs(vpX))*(frameWidth/vpW));
+                    if (wx==frameWidth-1) wx=frameWidth;
+                    wx=Math.max(0,Math.min(frameWidth,wx));
+                    int wy=(int)Math.rint((y-Math.abs(vpY))*(frameHeight/vpH));
+                    if (wy==frameHeight-1) wy=frameHeight;
+                    wy=Math.max(0,Math.min(frameHeight,wy));
+                    wireEvents.add("wire:"+wx+","+wy+",in="+inBounds);
+                }
+                return 0;
+            }
+            public int clientSendMouseButton(int b,boolean down) {
+                events.add("button:"+b+","+down);
+                if (inBounds) wireEvents.add("button:"+b+","+down);
+                return 0;
+            }
+            public int clientSendMouseWheel(int x,int y) {
+                events.add("wheel:"+x+","+y);
+                wireEvents.add("wheel:"+x+","+y);
+                return 0;
+            }
+        }
+    """,
+    "InputRegression.java": """
+        import android.content.Context;
+        import android.view.InputDevice;
+        import android.view.MotionEvent;
+        import com.example.parsecdemo.ClientGLSurface;
+        import parsec.bindings.Parsec;
+        import java.util.List;
+        import android.opengl.EGL14;
+        import android.opengl.EGLSurface;
+        import java.util.concurrent.TimeUnit;
+
+        public class InputRegression {
+            static int passed, failed;
+            static MotionEvent event(int action, float x, float y) {
+                return new MotionEvent(action,new float[]{x},new float[]{y});
+            }
+            static MotionEvent mouse(int action,float x,float y,int buttons) {
+                MotionEvent e=event(action,x,y);
+                e.source=InputDevice.SOURCE_MOUSE; e.buttons=buttons; return e;
+            }
+            static MotionEvent fingers(int action,float x,float y) {
+                return new MotionEvent(action,new float[]{x,x+40},new float[]{y,y});
+            }
+            static class Session {
+                final Parsec p=new Parsec();
+                final ClientGLSurface s=new ClientGLSurface(new Context());
+                Session(int vw,int vh,int sw,int sh) {
+                    s.layoutForTest(vw,vh); s.setParsec(p); s.renderInit();
+                    s.resizeForTest(sw,sh); s.setTrackpadMode(false); p.events.clear();
+                }
+                Session() { this(1080,2400,1080,2400); }
+            }
+            static void equal(Object expected,Object actual) {
+                if (!expected.equals(actual)) throw new AssertionError("expected "+expected+", got "+actual);
+            }
+            static void near(float expected,float actual) {
+                if (Math.abs(expected-actual)>0.001f) throw new AssertionError("expected "+expected+", got "+actual);
+            }
+            static void check(String name,Runnable test) {
+                try { test.run(); passed++; System.out.println("PASS "+name); }
+                catch (AssertionError e) { failed++; System.out.println("FAIL "+name+": "+e.getMessage()); }
+            }
+            static void hover(Session t,float x,float y) {
+                t.s.onGenericMotionEvent(mouse(MotionEvent.ACTION_HOVER_MOVE,x,y,0));
+            }
+            static EGLSurface frame(Session t) {
+                try {
+                    EGLSurface surface=EGL14.frames.poll(2,TimeUnit.SECONDS);
+                    if (surface==null) throw new AssertionError("renderer did not produce a frame");
+                    equal(surface.width,t.p.width); equal(surface.height,t.p.height);
+                    return surface;
+                } catch (InterruptedException e) { throw new AssertionError(e); }
+            }
+            static Thread startRenderer(Session t) {
+                EGL14.frames.clear(); EGL14.nextFrame.drainPermits();
+                t.s.available=true; t.s.renderInit();
+                try {
+                    var field=ClientGLSurface.class.getDeclaredField("renderer"); field.setAccessible(true);
+                    return (Thread)field.get(t.s);
+                } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+            }
+            static void stopRenderer(Session t,Thread thread) {
+                t.s.shutdown(); EGL14.nextFrame.release();
+                try { thread.join(2000); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+                if (thread.isAlive()) throw new AssertionError("renderer did not stop");
+                EGL14.frames.clear(); EGL14.nextFrame.drainPermits();
+                EGL14.widthAdjustment=EGL14.heightAdjustment=0;
+                android.opengl.GLES20.viewportOverride=null;
+            }
+            public static void main(String[] args) {
+                check("cancel pending direct click",()->{
+                    Session t=new Session();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_CANCEL,100,900));
+                    t.s.flushDelayedForTest(); equal(List.of(),t.p.events);
+                });
+                check("reset cancels delayed click and ignores old gesture",()->{
+                    Session t=new Session();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.resetTouchState(); t.p.events.clear(); t.s.flushDelayedForTest();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,200,1000));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,200,1000));
+                    equal(List.of(),t.p.events);
+                });
+                check("normal direct tap sends position and click",()->{
+                    Session t=new Session();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,900));
+                    equal(List.of("absolute:100,900","button:1,true","button:1,false"),t.p.events);
+                });
+                check("cancel active direct drag releases without another press",()->{
+                    Session t=new Session();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.flushDelayedForTest(); t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_CANCEL,110,910));
+                    equal(List.of("button:1,false"),t.p.events);
+                });
+                check("local view maps to actual EGL surface pixels",()->{
+                    Session t=new Session(1200,800,600,400);
+                    hover(t,600,400); equal(List.of("absolute:300,200"),t.p.events);
+                });
+                check("portrait and landscape view coordinates preserve local axes",()->{
+                    for (int[] size : new int[][]{{1080,2400},{2400,1080}}) {
+                        int w=size[0], h=size[1];
+                        Session t=new Session(w,h,w,h);
+                        hover(t,0,0); hover(t,w-1,0); hover(t,0,h-1);
+                        hover(t,w-1,h-1); hover(t,w/2f,h/2f);
+                        equal(List.of("absolute:0,0","absolute:"+(w-1)+",0",
+                            "absolute:0,"+(h-1),"absolute:"+(w-1)+","+(h-1),
+                            "absolute:"+(w/2)+","+(h/2)),t.p.events);
+                    }
+                });
+                check("SDK receives letterbox coordinates without double mapping",()->{
+                    Session t=new Session();
+                    hover(t,0,896); hover(t,1080,1504); hover(t,540,1200);
+                    equal(List.of("absolute:0,896","absolute:1079,1504","absolute:540,1200"),t.p.events);
+                });
+                check("out of bounds mouse positions clamp to surface",()->{
+                    Session t=new Session(1200,800,600,400);
+                    hover(t,-20,-30); hover(t,1300,900);
+                    equal(List.of("absolute:0,0","absolute:599,399"),t.p.events);
+                });
+                check("trackpad cursor uses local view bounds",()->{
+                    Session t=new Session(1200,800,600,400);
+                    final float[] cursor={0,0};
+                    t.s.setTrackpadListener((x,y,visible)->{ cursor[0]=x; cursor[1]=y; });
+                    t.s.setSensitivity(1); t.s.setTrackpadMode(true);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,10,10));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,2010,2010));
+                    equal(1199f,cursor[0]); equal(799f,cursor[1]);
+                });
+                check("surface resize recenters cursor in current view",()->{
+                    Session t=new Session(1080,2400,1080,2400);
+                    final float[] cursor={0,0};
+                    t.s.setTrackpadListener((x,y,visible)->{ cursor[0]=x; cursor[1]=y; });
+                    t.s.setTrackpadMode(true); t.s.layoutForTest(2400,1080);
+                    t.s.resizeForTest(2400,1080);
+                    equal(1200f,cursor[0]); equal(540f,cursor[1]);
+                });
+                check("reconnect restores surface dimensions including IME shrink",()->{
+                    Session t=new Session(1080,1400,1080,1400);
+                    Parsec next=new Parsec(); t.s.setParsec(null); t.s.setParsec(next);
+                    equal(1080,next.width); equal(1400,next.height);
+                });
+                check("hardware button can press again after reset",()->{
+                    Session t=new Session();
+                    t.s.onTouchEvent(mouse(MotionEvent.ACTION_DOWN,100,900,1));
+                    t.s.resetTouchState(); t.p.events.clear();
+                    t.s.onTouchEvent(mouse(MotionEvent.ACTION_DOWN,100,900,1));
+                    equal(List.of("absolute:100,900","button:1,true"),t.p.events);
+                });
+                check("pointer lock seeds hardware position after resize",()->{
+                    Session t=new Session(); t.s.setRelativeMouseMode(true);
+                    hover(t,800,1000); hover(t,810,980);
+                    equal(List.of("relative:10,-20"),t.p.events);
+                    t.s.resetTouchState(); t.p.events.clear();
+                    hover(t,300,400); hover(t,290,420);
+                    equal(List.of("relative:-10,20"),t.p.events);
+                });
+                check("relative source preserves signed deltas",()->{
+                    Session t=new Session(); t.s.setRelativeMouseMode(true);
+                    MotionEvent e=mouse(MotionEvent.ACTION_HOVER_MOVE,5,-3,0);
+                    e.source=InputDevice.SOURCE_MOUSE_RELATIVE;
+                    t.s.onGenericMotionEvent(e); equal(List.of("relative:5,-3"),t.p.events);
+                });
+                check("relative trackpad preserves local axes",()->{
+                    Session t=new Session(); t.s.setRelativeMouseMode(true); t.s.setSensitivity(1);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,110,80));
+                    equal(List.of("relative:10,-20"),t.p.events);
+                });
+                check("hardware wheel signs match SDK",()->{
+                    Session t=new Session();
+                    MotionEvent e=mouse(MotionEvent.ACTION_SCROLL,100,900,0);
+                    e.verticalScroll=2; e.horizontalScroll=-3;
+                    t.s.onGenericMotionEvent(e); equal(List.of("wheel:-6,-4"),t.p.events);
+                });
+                check("two finger scroll keeps both axes",()->{
+                    Session t=new Session(); t.s.setTrackpadMode(true);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.onTouchEvent(fingers(MotionEvent.ACTION_POINTER_DOWN,100,900));
+                    t.p.events.clear();
+                    t.s.onTouchEvent(fingers(MotionEvent.ACTION_MOVE,116,876));
+                    equal(List.of("wheel:4,-6"),t.p.events);
+                });
+                check("middle button wheel keeps signed ticks",()->{
+                    Session t=new Session(); t.s.sendScrollDelta(-2,3);
+                    equal(List.of("wheel:-4,6"),t.p.events);
+                });
+                List<List<String>> corners=List.of(
+                    List.of("absolute:0,0","absolute:1599,0","absolute:0,899","absolute:1599,899","absolute:800,450"),
+                    List.of("absolute:0,0","absolute:899,0","absolute:0,1599","absolute:899,1599","absolute:450,800"),
+                    List.of("absolute:0,0","absolute:1599,0","absolute:0,899","absolute:1599,899","absolute:800,450"),
+                    List.of("absolute:0,0","absolute:899,0","absolute:0,1599","absolute:899,1599","absolute:450,800"));
+                int[][] drawnCorners={{0,0,1600,0,0,900,1600,900},{1600,0,1600,900,0,0,0,900},
+                    {1600,900,0,900,1600,0,0,0},{0,900,0,0,1600,900,1600,0}};
+                String[] clicks={"absolute:400,225","absolute:225,400","absolute:400,225","absolute:225,400"};
+                String[] moves={"absolute:920,370","absolute:517,657","absolute:920,370","absolute:517,657"};
+                for (int turn=0;turn<4;turn++) {
+                    final int q=turn;
+                    check("rotation "+q*90+" absolute corners and bounds",()->{
+                        Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q); t.p.events.clear();
+                        equal(q%2==0?1600:900,t.p.width); equal(q%2==0?900:1600,t.p.height);
+                        hover(t,0,0); hover(t,1600,0); hover(t,0,900); hover(t,1600,900); hover(t,800,450);
+                        equal(corners.get(q),t.p.events); t.p.events.clear();
+                        hover(t,-20,-30); hover(t,2000,1200);
+                        equal(List.of(corners.get(q).get(0),corners.get(q).get(3)),t.p.events);
+                    });
+                    check("rotation "+q*90+" forward texture corners",()->{
+                        Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q);
+                        float[] m=t.s.textureMatrixForTest();
+                        int[][] points={{0,0},{1600,0},{0,900},{1600,900}};
+                        for (int i=0;i<4;i++) {
+                            near(drawnCorners[q][i*2],m[0]*points[i][0]+m[1]*points[i][1]+m[2]);
+                            near(drawnCorners[q][i*2+1],m[3]*points[i][0]+m[4]*points[i][1]+m[5]);
+                        }
+                    });
+                    check("rotation "+q*90+" hardware and touch relative vectors stay upright",()->{
+                        Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q);
+                        t.s.setRelativeMouseMode(true); t.s.setSensitivity(1); t.p.events.clear();
+                        MotionEvent e=mouse(MotionEvent.ACTION_HOVER_MOVE,12,-8,0);
+                        e.source=InputDevice.SOURCE_MOUSE_RELATIVE; t.s.onGenericMotionEvent(e);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,112,92));
+                        equal(List.of("relative:12,-8","relative:12,-8"),t.p.events);
+                    });
+                    check("rotation "+q*90+" direct tap and trackpad absolute motion stay upright",()->{
+                        Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q); t.p.events.clear();
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,400,225));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,400,225));
+                        equal(List.of(clicks[q],"button:1,true","button:1,false"),t.p.events);
+                        t.s.setTrackpadMode(true); t.s.setSensitivity(1); t.p.events.clear();
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,220,20));
+                        equal(List.of(moves[q]),t.p.events);
+                    });
+                    check("rotation "+q*90+" hardware two finger and middle wheel vectors stay upright",()->{
+                        Session t=new Session(1600,900,1600,900); t.s.setVideoQuarterTurns(q); t.p.events.clear();
+                        MotionEvent e=mouse(MotionEvent.ACTION_SCROLL,100,100,0);
+                        e.horizontalScroll=2; e.verticalScroll=3; t.s.onGenericMotionEvent(e);
+                        t.s.sendScrollDelta(2,-3); equal(List.of("wheel:4,-6","wheel:4,-6"),t.p.events);
+                        t.s.setTrackpadMode(true);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                        t.s.onTouchEvent(fingers(MotionEvent.ACTION_POINTER_DOWN,100,100));
+                        t.p.events.clear(); t.s.onTouchEvent(fingers(MotionEvent.ACTION_MOVE,116,76));
+                        equal(List.of("wheel:4,-6"),t.p.events);
+                    });
+                }
+                check("OnePlus PLZ110 sideways 1080x1920 stream rotated 90 aligns cursor and clicks",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.p.setHostFrame(1080,1920);
+                    t.s.setVideoQuarterTurns(1);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        EGLSurface rotated=frame(t);
+                        equal(1080,rotated.width); equal(2344,rotated.height);
+                        t.p.events.clear(); t.p.wireEvents.clear();
+                        // Desktop fills [212..2132] x [0..1080] on the 2344x1080 phone screen.
+                        // Center is (1172, 540). Swipe Left, Right, Up, Down and check host wire axes!
+                        hover(t,212,0);     // desktop top-left -> wire (0, 1), inBounds=true
+                        hover(t,2131,1079); // desktop bottom-right -> wire (1080, 1918), inBounds=true
+                        hover(t,1172,540);  // desktop center -> wire (540, 960), inBounds=true
+                        equal(List.of(
+                            "wire:0,1,in=true",
+                            "wire:1080,1918,in=true",
+                            "wire:540,960,in=true"),t.p.wireEvents);
+                        // Titlebar & taskbar direct taps must stay inBounds so SDK does not drop clicks.
+                        t.p.wireEvents.clear();
+                        t.s.setTrackpadMode(false);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,1172,0));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,1172,0));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,1172,1079));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,1172,1079));
+                        equal(List.of(
+                            "wire:540,1,in=true","button:1,true","button:1,false",
+                            "wire:540,1918,in=true","button:1,true","button:1,false"),t.p.wireEvents);
+                        // Trackpad 4-direction swipes from center (1172, 540):
+                        t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                        t.p.wireEvents.clear();
+                        // Left (-192, 0) -> wireX decreases by 108 (540->432), wireY stays 960
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,308,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,308,500));
+                        // Right (+384, 0) -> wireX increases (432->648), wireY stays 960
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,884,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,884,500));
+                        // Up (0, -270) -> wireY decreases (960->480), wireX stays 648
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,230));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,230));
+                        // Down (0, +540) -> wireY increases (480->1440), wireX stays 648
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,500,1040));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,1040));
+                        equal(List.of(
+                            "wire:432,960,in=true",
+                            "wire:648,960,in=true",
+                            "wire:648,480,in=true",
+                            "wire:648,1440,in=true"),t.p.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("portrait view with 90-rotated 1080x1920 stream maps letterbox cleanly",()->{
+                    Session t=new Session(1080,2344,1080,2344);
+                    t.p.setHostFrame(1080,1920);
+                    t.s.setVideoQuarterTurns(1);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        EGLSurface rotated=frame(t);
+                        equal(2344,rotated.width); equal(1080,rotated.height);
+                        // GLViewport inside 2344x1080 for 1080x1920 is [868, 0, 608, 1080]
+                        // Rotated 90 CW into 1080x2344 -> visible desktop is [0..1080] x [868..1476]
+                        t.p.wireEvents.clear();
+                        hover(t,0,868);
+                        hover(t,540,1172);
+                        hover(t,1079,1475);
+                        equal(List.of(
+                            "wire:1,0,in=true",
+                            "wire:540,960,in=true",
+                            "wire:1080,1916,in=true"),t.p.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("odd EGL letterbox margin stays inBounds on top and bottom edges",()->{
+                    Session t=new Session(2345,1080,2345,1080);
+                    t.p.setHostFrame(1080,1920);
+                    t.s.setVideoQuarterTurns(1);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
+                        t.p.wireEvents.clear();
+                        hover(t,1172,0);
+                        hover(t,1172,1079);
+                        equal(List.of("wire:540,0,in=true","wire:540,1918,in=true"),t.p.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("relative mode does not revive local cursor or send absolute jumps",()->{
+                    Session t=new Session(1600,900,1600,900);
+                    List<Boolean> vis=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,visible)->vis.add(visible));
+                    t.s.setTrackpadMode(true);
+                    t.s.setRelativeMouseMode(true);
+                    t.p.events.clear(); vis.clear();
+                    t.s.resetTouchState();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,400,400));
+                    t.s.onTouchEvent(fingers(MotionEvent.ACTION_POINTER_DOWN,400,400));
+                    equal(List.of(),vis);
+                    for (String ev : t.p.events) {
+                        if (ev.startsWith("absolute:")) throw new AssertionError("unexpected "+ev);
+                    }
+                });
+                check("rotation cancels pending click and invalidates old gesture",()->{
+                    Session t=new Session(); t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.s.setVideoQuarterTurns(1); t.p.events.clear(); t.s.flushDelayedForTest();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,120,120));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,120,120)); equal(List.of(),t.p.events);
+                });
+                check("rotated reconnect restores buffer size and resize keeps rotation",()->{
+                    Session t=new Session(); t.s.setVideoQuarterTurns(3);
+                    Parsec next=new Parsec(); t.s.setParsec(null); t.s.setParsec(next);
+                    equal(2400,next.width); equal(1080,next.height);
+                    t.s.layoutForTest(2400,1080); t.s.resizeForTest(2400,1080);
+                    equal(1080,next.width); equal(2400,next.height); next.events.clear();
+                    hover(t,600,270); equal(List.of("absolute:270,600"),next.events);
+                });
+                check("rotation waits for EGL resize before accepting input",()->{
+                    Session t=new Session(1600,900,1600,900); Thread renderer=startRenderer(t);
+                    try {
+                        EGLSurface previous=frame(t);
+                        t.s.setVideoQuarterTurns(1); t.p.events.clear();
+                        hover(t,400,225); equal(List.of(),t.p.events);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,400,225));
+                        t.s.flushDelayedForTest(); equal(List.of(),t.p.events);
+                        t.s.setParsec(null); t.s.setParsec(t.p);
+                        equal(1600,t.p.width); equal(900,t.p.height); t.p.events.clear();
+                        EGL14.nextFrame.release(); EGLSurface rotated=frame(t);
+                        equal(true,previous.destroyed); equal(900,rotated.width); equal(1600,rotated.height);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,400,225)); equal(List.of(),t.p.events);
+                        hover(t,400,225); equal(List.of("absolute:225,400"),t.p.events);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("live EGL surface follows every rotation and portrait landscape resize",()->{
+                    Session t=new Session(1600,900,1600,900); Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
+                        for (int q:new int[]{1,2,3,0}) {
+                            t.s.setVideoQuarterTurns(q); EGL14.nextFrame.release();
+                            EGLSurface surface=frame(t);
+                            equal(q%2==0?1600:900,surface.width); equal(q%2==0?900:1600,surface.height);
+                            t.p.events.clear(); hover(t,400,225); equal(List.of(clicks[q]),t.p.events);
+                        }
+                        t.s.layoutForTest(900,1600); t.s.resizeForTest(900,1600);
+                        EGL14.nextFrame.release(); EGLSurface portrait=frame(t);
+                        equal(900,portrait.width); equal(1600,portrait.height);
+                        t.s.layoutForTest(1600,650); t.s.resizeForTest(1600,650);
+                        EGL14.nextFrame.release(); EGLSurface keyboard=frame(t);
+                        equal(1600,keyboard.width); equal(650,keyboard.height);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("SDK and mouse use actual queried EGL dimensions",()->{
+                    Session t=new Session(1600,900,1600,900);
+                    EGL14.widthAdjustment=-8; EGL14.heightAdjustment=-4;
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t); equal(1592,t.p.width); equal(896,t.p.height);
+                        t.p.events.clear(); hover(t,800,450);
+                        equal(List.of("absolute:796,448"),t.p.events);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("diagnostics record actual gestures SDK outputs and graphics boundaries",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.p.setHostFrame(1080,1920);
+                    t.s.setVideoQuarterTurns(1);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    List<String> overlayPositions=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,visible)->overlayPositions.add(x+","+y));
+                    t.s.startInputDiagnostics("diagnostic-device"); Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
+                        t.s.onSurfaceTextureUpdated(t.s.getSurfaceTexture());
+                        long time=10000;
+                        for (int[] delta:new int[][]{{-192,0},{192,0},{0,-270},{0,270}}) {
+                            MotionEvent down=event(MotionEvent.ACTION_DOWN,500,500); down.time=time;
+                            t.s.onTouchEvent(down);
+                            MotionEvent move=event(MotionEvent.ACTION_MOVE,500+delta[0],500+delta[1]);
+                            move.time=time+120; t.s.onTouchEvent(move);
+                            MotionEvent up=event(MotionEvent.ACTION_UP,move.getX(),move.getY());
+                            up.time=time+140; t.s.onTouchEvent(up); time+=400;
+                        }
+                        String trace=t.s.stopInputDiagnostics();
+                        for (String value:List.of("diagnostic-device", "videoRotation=90", "relative=false",
+                                "delta=-192.0,0.0", "delta=192.0,0.0", "delta=0.0,-270.0", "delta=0.0,270.0",
+                                "sdk=432,1172", "sdk=540,1172", "sdk=540,692", "overlay local=980.0,540.0",
+                                "GLViewport=[0, 212, 1080, 1920]", "surfaceTextureMatrix=")) {
+                            if (!trace.contains(value)) throw new AssertionError("missing trace: "+value);
+                        }
+                        if (!overlayPositions.contains("980.0,540.0")) {
+                            throw new AssertionError("cursor overlay did not follow the left gesture");
+                        }
+                        equal(false,t.s.isInputDiagnosticsRunning());
+                        hover(t,1,1); equal(trace,t.s.stopInputDiagnostics());
+                    } finally { stopRenderer(t,renderer); }
+                });
+                System.out.println(passed+" passed, "+failed+" failed");
+                if (failed>0) System.exit(1);
+            }
+        }
+    """,
+    "ParseSources.java": """
+        import com.sun.source.util.JavacTask;
+        import javax.tools.*;
+        import java.util.List;
+        public class ParseSources {
+            public static void main(String[] args) throws Exception {
+                JavaCompiler compiler=ToolProvider.getSystemJavaCompiler();
+                DiagnosticCollector<JavaFileObject> diagnostics=new DiagnosticCollector<>();
+                try (StandardJavaFileManager files=compiler.getStandardFileManager(
+                        diagnostics,null,java.nio.charset.StandardCharsets.UTF_8)) {
+                    JavacTask task=(JavacTask)compiler.getTask(null,files,diagnostics,
+                        List.of("-proc:none"),null,files.getJavaFileObjects(args));
+                    task.parse();
+                    for (Diagnostic<?> d : diagnostics.getDiagnostics()) {
+                        if (d.getKind()==Diagnostic.Kind.ERROR) throw new AssertionError(d.toString());
+                    }
+                }
+                System.out.println("PASS production Java syntax");
+            }
+        }
+    """,
+}
+
+for egl_type in ("EGLConfig", "EGLContext", "EGLDisplay"):
+    FIXTURES[f"android/opengl/{egl_type}.java"] = (
+        f"package android.opengl; public class {egl_type} {{}}"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--surface-source", type=Path, default=SURFACE)
+    args = parser.parse_args()
+    for command in ("javac", "java"):
+        if not shutil.which(command):
+            parser.error(f"{command} is required (JDK 17+)")
+    with tempfile.TemporaryDirectory(prefix="openparsec-input-") as directory:
+        work = Path(directory)
+        files = []
+        for name, source in FIXTURES.items():
+            path = work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(source), encoding="utf-8")
+            files.append(str(path))
+        source = work / "com/example/parsecdemo/ClientGLSurface.java"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.surface_source, source)
+        rotation = source.with_name("VideoRotation.java")
+        shutil.copyfile(SURFACE.with_name("VideoRotation.java"), rotation)
+        files.append(str(rotation))
+        subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(work),
+                        *files, str(source)], check=True, timeout=20)
+        subprocess.run(["java", "-cp", str(work), "ParseSources", str(args.surface_source),
+                        str(ACTIVITY)], check=True, timeout=10)
+        subprocess.run(["java", "-cp", str(work), "InputRegression"], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

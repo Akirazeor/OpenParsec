@@ -1,26 +1,26 @@
 package com.example.parsecdemo;
 
 import android.content.Context;
-import android.opengl.GLSurfaceView;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
+import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.TextureView;
+import android.widget.Toast;
 
-import javax.microedition.khronos.opengles.GL10;
 
 import parsec.bindings.Parsec;
 
-/**
- * GLSurfaceView wrapper that:
- *  - renders Parsec stream
- *  - exposes Touchpad and Direct input modes (OpenParsec-equivalent)
- *  - reports a local visual cursor position to a TrackpadListener for an
- *    Android overlay view that traverses the entire visible viewport
- *  - maps client coordinates to host coordinates with the OpenParsec
- *    aspect-ratio (letterbox) math so the host cursor can reach the
- *    edges of the rendered frame even when aspects mismatch
- */
-public class ClientGLSurface extends GLSurfaceView {
+/** 视频和输入共用同一个 View；SDK 负责缓冲区内的黑边与主机分辨率映射。 */
+public class ClientGLSurface extends TextureView implements TextureView.SurfaceTextureListener {
     public interface TrackpadListener {
         void onTrackpadCursorChanged(float x, float y, boolean visible);
     }
@@ -31,6 +31,27 @@ public class ClientGLSurface extends GLSurfaceView {
 
     private volatile int surfaceWidth = 0;
     private volatile int surfaceHeight = 0;
+    private int glViewportX = 0;
+    private int glViewportY = 0;
+    private int glViewportWidth = 0;
+    private int glViewportHeight = 0;
+    private int videoQuarterTurns;
+    private final Matrix videoMatrix = new Matrix();
+    private final float[] videoMatrixValues = new float[9];
+    private final float[] mappedInput = new float[2];
+    private final VideoRotation.ViewportLayout viewportLayout = new VideoRotation.ViewportLayout();
+    private boolean renderInitialized;
+    private boolean renderPaused;
+    private VideoRenderer renderer;
+
+    private final java.util.ArrayDeque<String> inputDiagnosticLines = new java.util.ArrayDeque<>();
+    private String inputDiagnosticContext = "";
+    private volatile boolean inputDiagnosticEnabled;
+    private volatile boolean inputDiagnosticViewportPending;
+    private boolean inputDiagnosticTexturePending;
+    private boolean inputDiagnosticSample;
+    private long inputDiagnosticLastMove;
+    private float inputDiagnosticLastX, inputDiagnosticLastY;
 
     private boolean trackpadMode = true;
     private float sensitivity = 1.6f;
@@ -61,6 +82,7 @@ public class ClientGLSurface extends GLSurfaceView {
     private float downX = 0f;
     private float downY = 0f;
     private long downTime = 0L;
+    private boolean touchGestureActive = false;
     private static final float TAP_SLOP_PX = 12f;
     private static final long TAP_MAX_MS = 180L;
 
@@ -127,8 +149,6 @@ public class ClientGLSurface extends GLSurfaceView {
      *  the decision sticks until all fingers lift. */
     private boolean panning = false;
 
-    private int hostWidth = 1920;
-    private int hostHeight = 1080;
 
     private TrackpadListener trackpadListener;
 
@@ -175,6 +195,7 @@ public class ClientGLSurface extends GLSurfaceView {
         setScaleY(zoom);
         setTranslationX(panX);
         setTranslationY(panY);
+        notifyCursor(trackpadMode);
     }
 
     /** Clamp pan so the scaled surface can't be dragged completely off the
@@ -225,10 +246,16 @@ public class ClientGLSurface extends GLSurfaceView {
     public boolean isZoomEnabled() { return zoomEnabled; }
 
     public void setParsec(Parsec parsec) {
+        resetTouchState();
         synchronized (parsecLock) {
             this.parsec = parsec;
             this.parsecAlive = parsec != null;
+            if (parsecAlive && surfaceWidth > 0 && surfaceHeight > 0
+                    && (renderer == null || !renderer.resizePending)) {
+                parsec.clientSetDimensions(surfaceWidth, surfaceHeight);
+            }
         }
+        if (parsec != null) startRenderer();
     }
 
     public void setTrackpadListener(TrackpadListener l) {
@@ -238,9 +265,9 @@ public class ClientGLSurface extends GLSurfaceView {
     public void setTrackpadMode(boolean enabled) {
         this.trackpadMode = enabled;
         if (enabled) {
-            if (surfaceWidth > 0 && surfaceHeight > 0) {
-                cursorX = surfaceWidth / 2f;
-                cursorY = surfaceHeight / 2f;
+            if (getWidth() > 0 && getHeight() > 0) {
+                cursorX = getWidth() / 2f;
+                cursorY = getHeight() / 2f;
                 sendAbsoluteMotionMapped(cursorX, cursorY);
                 notifyCursor(true);
             }
@@ -283,11 +310,7 @@ public class ClientGLSurface extends GLSurfaceView {
      *  applied. Called by the on-screen middle-button row when the user
      *  drags up/down on the M button itself. */
     public void sendScrollDelta(int ticksX, int ticksY) {
-        synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) {
-                parsec.clientSendMouseWheel(scaledTick(ticksX), scaledTick(ticksY));
-            }
-        }
+        sendWheel(scaledTick(ticksX), scaledTick(ticksY));
     }
 
     /** Press or release a specific mouse button (used by the on-screen button row). */
@@ -297,33 +320,18 @@ public class ClientGLSurface extends GLSurfaceView {
         }
     }
 
-    public void setHostDimensions(int w, int h) {
-        if (w > 0) this.hostWidth = w;
-        if (h > 0) this.hostHeight = h;
-    }
-
-    /** Called by ParsecActivity when the visible view is resized (fold/unfold, rotation).
-     *  Note: this does NOT push dimensions to Parsec directly — the GL renderer's
-     *  onSurfaceChanged is the authoritative source and runs against the actual
-     *  EGL surface size. Passing root dimensions here would race with that and
-     *  could leave the host renderer with the wrong viewport (off-center). */
-    public void onClientResize(int width, int height) {
-        // Only update bookkeeping if it isn't already matching the GL side.
-        if (surfaceWidth != width || surfaceHeight != height) {
-            surfaceWidth = width;
-            surfaceHeight = height;
-        }
-        // Re-center cursor to the new viewport
-        cursorX = width / 2f;
-        cursorY = height / 2f;
-        if (trackpadMode) notifyCursor(true);
-    }
 
     /** Wipe transient input state so a fold/unfold (which can drop touch events
      *  mid-gesture) doesn't leave us with phantom held buttons, stuck scroll
      *  mode, or a frozen finger position. Releases all mouse buttons on the
      *  host side, clears scroll accumulation, and re-centers the cursor. */
     public void resetTouchState() {
+        cancelDirectPendingClick();
+        touchGestureActive = false;
+        pinching = false;
+        panning = false;
+        lastMouseButtons = 0;
+        lastMousePositionValid = false;
         scrollMode = false;
         scrollAccum = 0f;
         externalButtonHeld = false;
@@ -332,6 +340,8 @@ public class ClientGLSurface extends GLSurfaceView {
         lastX = lastY = 0f;
         twoFingerScroll = false;
         twoFingerScrollAccum = 0f;
+        twoFingerScrollAccumX = 0f;
+        twoFingerLastCentroidX = 0f;
         twoFingerLastCentroidY = 0f;
         tapTapHoldDragActive = false;
         directLeftHeld = false;
@@ -344,49 +354,305 @@ public class ClientGLSurface extends GLSurfaceView {
                 parsec.clientSendMouseButton(3 /* MOUSE_R */, false);
             }
         }
-        if (surfaceWidth > 0 && surfaceHeight > 0) {
-            cursorX = surfaceWidth / 2f;
-            cursorY = surfaceHeight / 2f;
-            if (trackpadMode) {
+        if (getWidth() > 0 && getHeight() > 0) {
+            cursorX = getWidth() / 2f;
+            cursorY = getHeight() / 2f;
+            if (trackpadMode && !relativeMouseMode) {
                 sendAbsoluteMotionMapped(cursorX, cursorY);
                 notifyCursor(true);
             }
         }
     }
 
+    public boolean isInputDiagnosticsRunning() { return inputDiagnosticEnabled; }
+
+    public void startInputDiagnostics(String deviceContext) {
+        synchronized (inputDiagnosticLines) {
+            inputDiagnosticLines.clear();
+            inputDiagnosticContext = deviceContext + "\nview=" + getWidth() + "x" + getHeight()
+                    + ", EGL=" + surfaceWidth + "x" + surfaceHeight
+                    + ", videoRotation=" + videoQuarterTurns * 90
+                    + ", touchpad=" + trackpadMode + ", relative=" + relativeMouseMode
+                    + ", sensitivity=" + sensitivity
+                    + "\nvideoMatrix=" + java.util.Arrays.toString(videoMatrixValues);
+        }
+        inputDiagnosticLastMove = 0;
+        inputDiagnosticSample = false;
+        inputDiagnosticTexturePending = true;
+        inputDiagnosticViewportPending = true;
+        inputDiagnosticEnabled = true;
+    }
+
+    public String stopInputDiagnostics() {
+        inputDiagnosticEnabled = false;
+        inputDiagnosticSample = false;
+        synchronized (inputDiagnosticLines) {
+            return inputDiagnosticContext + "\n" + String.join("\n", inputDiagnosticLines);
+        }
+    }
+
+    private void recordInputDiagnostic(String line) {
+        if (!inputDiagnosticEnabled) return;
+        synchronized (inputDiagnosticLines) {
+            if (inputDiagnosticLines.size() == 160) inputDiagnosticLines.removeFirst();
+            inputDiagnosticLines.addLast(line);
+        }
+    }
+
+    private void traceInputEvent(MotionEvent event) {
+        inputDiagnosticSample = false;
+        if (!inputDiagnosticEnabled) return;
+        int action = event.getActionMasked();
+        long time = event.getEventTime();
+        if ((action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE)
+                && time - inputDiagnosticLastMove < 100) return;
+        float x = event.getX(), y = event.getY();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_HOVER_ENTER) {
+            inputDiagnosticLastX = x;
+            inputDiagnosticLastY = y;
+        }
+        inputDiagnosticSample = true;
+        recordInputDiagnostic("event t=" + time + " action=" + action + " source=" + event.getSource()
+                + " local=" + x + "," + y + " raw=" + event.getRawX() + "," + event.getRawY()
+                + " delta=" + (x - inputDiagnosticLastX) + "," + (y - inputDiagnosticLastY)
+                + " relative=" + relativeMouseMode);
+        inputDiagnosticLastMove = time;
+        inputDiagnosticLastX = x;
+        inputDiagnosticLastY = y;
+    }
+
+    public void setVideoQuarterTurns(int quarterTurns) {
+        int next = quarterTurns & 3;
+        if (videoQuarterTurns == next) return;
+        videoQuarterTurns = next;
+        updateVideoLayout(getWidth(), getHeight());
+    }
+
+    private void updateVideoLayout(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        boolean sideways = (videoQuarterTurns & 1) != 0;
+        int bufferWidth = sideways ? height : width;
+        int bufferHeight = sideways ? width : height;
+        VideoRotation.textureMatrix(videoMatrixValues, width, height, videoQuarterTurns);
+        videoMatrix.setValues(videoMatrixValues);
+        setTransform(videoMatrix);
+        synchronized (parsecLock) {
+            boolean resized = surfaceWidth != bufferWidth || surfaceHeight != bufferHeight;
+            if (resized) {
+                glViewportX = glViewportY = glViewportWidth = glViewportHeight = 0;
+                if (renderer != null) renderer.resizePending = true;
+            }
+            surfaceWidth = bufferWidth;
+            surfaceHeight = bufferHeight;
+            SurfaceTexture texture = getSurfaceTexture();
+            if (texture != null) texture.setDefaultBufferSize(bufferWidth, bufferHeight);
+            if (parsecAlive && parsec != null && (renderer == null || !renderer.resizePending)) {
+                parsec.clientSetDimensions(bufferWidth, bufferHeight);
+            }
+        }
+        resetTouchState();
+    }
+
     public void renderInit() {
-        setEGLContextClientVersion(2);
-        setRenderer(new Renderer() {
-            @Override public void onSurfaceCreated(GL10 gl10, javax.microedition.khronos.egl.EGLConfig eglConfig) {}
-            @Override public void onSurfaceChanged(GL10 gl10, int width, int height) {
-                surfaceWidth = width;
-                surfaceHeight = height;
-                if (cursorX == 0f && cursorY == 0f) {
-                    cursorX = width / 2f;
-                    cursorY = height / 2f;
-                }
-                synchronized (parsecLock) {
-                    if (parsecAlive && parsec != null) parsec.clientSetDimensions(width, height);
-                }
-                if (trackpadMode) notifyCursor(true);
+        renderInitialized = true;
+        setSurfaceTextureListener(this);
+        startRenderer();
+    }
+
+    private void startRenderer() {
+        if (!renderInitialized || renderPaused || renderer != null || !isAvailable()) return;
+        updateVideoLayout(getWidth(), getHeight());
+        renderer = new VideoRenderer(getSurfaceTexture());
+        renderer.start();
+    }
+
+    public void onPause() {
+        renderPaused = true;
+        resetTouchState();
+        if (renderer != null) renderer.stopping = true;
+    }
+
+    public void onResume() {
+        renderPaused = false;
+        startRenderer();
+    }
+
+    @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) {
+        updateVideoLayout(width, height);
+        startRenderer();
+    }
+
+    @Override public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int width, int height) {
+        updateVideoLayout(width, height);
+    }
+
+    @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+        if (renderer != null && renderer.texture == texture) {
+            renderer.releaseTexture = true;
+            renderer.stopping = true;
+        } else {
+            texture.release();
+        }
+        // 不阻塞 UI 等待 eglSwapBuffers；渲染线程退出后再释放其纹理。
+        return false;
+    }
+
+    @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
+        if (inputDiagnosticEnabled && inputDiagnosticTexturePending) {
+            inputDiagnosticTexturePending = false;
+            float[] matrix = new float[16];
+            texture.getTransformMatrix(matrix);
+            synchronized (inputDiagnosticLines) {
+                inputDiagnosticContext += "\nsurfaceTextureMatrix=" + java.util.Arrays.toString(matrix);
             }
-            @Override public void onDrawFrame(GL10 gl10) {
-                synchronized (parsecLock) {
-                    if (!parsecAlive || parsec == null) return;
-                    parsec.clientPollAudio();
-                    // Drain client events (cursor mode, rumble, host clipboard)
-                    // once per frame; the UI-thread IO pump reads the results.
-                    parsec.clientPollEvents();
-                    parsec.clientGLRenderFrame();
-                }
-                framesRendered++; // for the stats-overlay FPS estimate
+        }
+    }
+
+    private final class VideoRenderer extends Thread {
+        final SurfaceTexture texture;
+        volatile boolean stopping;
+        volatile boolean resizePending = true;
+        boolean releaseTexture;
+
+        VideoRenderer(SurfaceTexture texture) {
+            super("ParsecVideo");
+            this.texture = texture;
+        }
+
+        private void checkEgl(boolean success, String operation) {
+            if (!success) {
+                throw new IllegalStateException(operation + ": EGL 0x"
+                        + Integer.toHexString(EGL14.eglGetError()));
             }
-        });
-        setRenderMode(RENDERMODE_CONTINUOUSLY);
-        setPreserveEGLContextOnPause(true);
+        }
+
+        @Override public void run() {
+            EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            EGLContext context = EGL14.EGL_NO_CONTEXT;
+            EGLSurface window = EGL14.EGL_NO_SURFACE;
+            boolean current = false;
+            Parsec glClient = null;
+            try {
+                checkEgl(display != EGL14.EGL_NO_DISPLAY, "eglGetDisplay");
+                int[] version = new int[2];
+                checkEgl(EGL14.eglInitialize(display, version, 0, version, 1), "eglInitialize");
+                int[] attributes = {
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                        EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8, EGL14.EGL_NONE};
+                EGLConfig[] configs = new EGLConfig[1];
+                int[] count = new int[1];
+                checkEgl(EGL14.eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0)
+                        && count[0] > 0, "eglChooseConfig");
+                context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT,
+                        new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+                checkEgl(context != EGL14.EGL_NO_CONTEXT, "eglCreateContext");
+                int[] dimensions = new int[2];
+                int[] diagnosticViewport = new int[4];
+                while (!stopping) {
+                    synchronized (parsecLock) {
+                        if (stopping) break;
+                        if (resizePending) {
+                            // 缓冲区尺寸变化后重建 EGL 绘制面，保留当前 GL 上下文和 SDK 纹理。
+                            if (current) {
+                                checkEgl(EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE,
+                                        EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT), "eglMakeCurrent");
+                                current = false;
+                            }
+                            if (window != EGL14.EGL_NO_SURFACE) {
+                                checkEgl(EGL14.eglDestroySurface(display, window), "eglDestroySurface");
+                                window = EGL14.EGL_NO_SURFACE;
+                            }
+                            texture.setDefaultBufferSize(surfaceWidth, surfaceHeight);
+                            window = EGL14.eglCreateWindowSurface(display, configs[0], texture,
+                                    new int[]{EGL14.EGL_NONE}, 0);
+                            checkEgl(window != EGL14.EGL_NO_SURFACE, "eglCreateWindowSurface");
+                            checkEgl(EGL14.eglMakeCurrent(display, window, window, context), "eglMakeCurrent");
+                            current = true;
+                            checkEgl(EGL14.eglSwapInterval(display, 1), "eglSwapInterval");
+                            checkEgl(EGL14.eglQuerySurface(display, window, EGL14.EGL_WIDTH, dimensions, 0)
+                                    && EGL14.eglQuerySurface(display, window, EGL14.EGL_HEIGHT, dimensions, 1)
+                                    && dimensions[0] > 0 && dimensions[1] > 0, "eglQuerySurface");
+                            surfaceWidth = dimensions[0];
+                            surfaceHeight = dimensions[1];
+                            glViewportX = glViewportY = glViewportWidth = glViewportHeight = 0;
+                            glClient = null;
+                            resizePending = false;
+                            GLES20.glClearColor(0f, 0f, 0f, 1f);
+                            Log.i("ParsecVideo", "EGL surface " + surfaceWidth + "x" + surfaceHeight
+                                    + ", video rotation " + videoQuarterTurns * 90);
+                        }
+                        if (parsecAlive && parsec != null) {
+                            if (glClient != parsec) {
+                                glClient = parsec;
+                                glClient.clientSetDimensions(surfaceWidth, surfaceHeight);
+                            }
+                            parsec.clientPollAudio();
+                            parsec.clientPollEvents();
+                            parsec.clientGLRenderFrame();
+                            GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, diagnosticViewport, 0);
+                            if (diagnosticViewport[2] > 0 && diagnosticViewport[3] > 0
+                                    && diagnosticViewport[0] >= 0 && diagnosticViewport[1] >= 0
+                                    && diagnosticViewport[0] + diagnosticViewport[2] <= surfaceWidth
+                                    && diagnosticViewport[1] + diagnosticViewport[3] <= surfaceHeight) {
+                                glViewportX = diagnosticViewport[0];
+                                glViewportY = diagnosticViewport[1];
+                                glViewportWidth = diagnosticViewport[2];
+                                glViewportHeight = diagnosticViewport[3];
+                            }
+                            if (inputDiagnosticEnabled && inputDiagnosticViewportPending) {
+                                inputDiagnosticViewportPending = false;
+                                synchronized (inputDiagnosticLines) {
+                                    inputDiagnosticContext += "\nGLViewport="
+                                            + java.util.Arrays.toString(diagnosticViewport)
+                                            + " EGL=" + surfaceWidth + "x" + surfaceHeight;
+                                }
+                            }
+                            framesRendered++;
+                        } else {
+                            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+                        }
+                    }
+                    if (!EGL14.eglSwapBuffers(display, window)) {
+                        if (stopping) break;
+                        checkEgl(false, "eglSwapBuffers");
+                    }
+                }
+            } catch (IllegalStateException error) {
+                if (!stopping) {
+                    Log.e("ParsecVideo", "视频渲染失败", error);
+                    post(() -> Toast.makeText(getContext(), "视频渲染失败，请重新连接", Toast.LENGTH_LONG).show());
+                }
+            } finally {
+                if (current) {
+                    synchronized (parsecLock) {
+                        // shutdown 后 SDK 可能已销毁，不能再使用旧客户端的指针。
+                        if (parsecAlive && glClient != null && glClient == parsec) {
+                            glClient.clientGLDestroy();
+                        }
+                    }
+                    EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE,
+                            EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                }
+                if (window != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, window);
+                if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context);
+                if (display != EGL14.EGL_NO_DISPLAY) EGL14.eglTerminate(display);
+                EGL14.eglReleaseThread();
+                post(() -> {
+                    if (releaseTexture) texture.release();
+                    if (renderer == this) {
+                        renderer = null;
+                        if (stopping) startRenderer();
+                    }
+                });
+            }
+        }
     }
 
     public void shutdown() {
+        renderPaused = true;
+        if (renderer != null) renderer.stopping = true;
         synchronized (parsecLock) {
             parsecAlive = false;
             parsec = null;
@@ -396,12 +662,20 @@ public class ClientGLSurface extends GLSurfaceView {
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         super.onTouchEvent(ev);
-        if (!parsecAlive) return true;
+        traceInputEvent(ev);
+        if (!parsecAlive || (renderer != null && renderer.resizePending)) return true;
 
         // External mouse / trackpad input (Bluetooth, USB, DeX, ChromeOS) —
         // route to a dedicated handler so right-click + middle-click +
         // wheel land on the right host buttons.
         if (isMouseSource(ev)) return handleMouseTouchEvent(ev);
+
+        int touchAction = ev.getActionMasked();
+        if (touchAction == MotionEvent.ACTION_DOWN) touchGestureActive = true;
+        else if (!touchGestureActive) return true;
+        if (touchAction == MotionEvent.ACTION_UP || touchAction == MotionEvent.ACTION_CANCEL) {
+            touchGestureActive = false;
+        }
 
         // Zoom mode is opt-in via the FAB. When it's OFF, every touch flows
         // straight to the regular trackpad / direct handler — pinches become
@@ -449,13 +723,16 @@ public class ClientGLSurface extends GLSurfaceView {
 
     private float panLastCx = 0f, panLastCy = 0f;
 
-    /** Send a relative (pointer-lock) motion delta to the host. */
-    private void sendRelativeMotion(float dx, float dy) {
-        int rx = Math.round(dx * sensitivity);
-        int ry = Math.round(dy * sensitivity);
-        if (rx == 0 && ry == 0) return;
+    /** 相对位移保持正向桌面轴；触摸应用灵敏度，硬件相对鼠标保留原始增量。 */
+    private void sendRelativeMotion(float dx, float dy, float scale) {
         synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) parsec.clientSendMouseMotion(true, rx, ry);
+            if (!parsecAlive || parsec == null) return;
+            int rx = Math.round(dx * scale);
+            int ry = Math.round(dy * scale);
+            if (inputDiagnosticEnabled && inputDiagnosticSample) {
+                recordInputDiagnostic("relative input=" + dx + "," + dy + " sdk=" + rx + "," + ry);
+            }
+            if (rx != 0 || ry != 0) parsec.clientSendMouseMotion(true, rx, ry);
         }
     }
 
@@ -475,12 +752,17 @@ public class ClientGLSurface extends GLSurfaceView {
      *  and the local cursor is hidden (the host draws its own). Toggled by the
      *  activity's IO pump from Parsec.clientGetCursorRelative(). */
     private volatile boolean relativeMouseMode = false;
-    public void setRelativeMouseMode(boolean on) { this.relativeMouseMode = on; }
+    public void setRelativeMouseMode(boolean on) {
+        this.relativeMouseMode = on;
+        if (on) notifyCursor(false);
+        else if (trackpadMode) notifyCursor(true);
+    }
     public boolean isRelativeMouseMode() { return relativeMouseMode; }
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent ev) {
-        if (!parsecAlive) return false;
+        traceInputEvent(ev);
+        if (!parsecAlive || (renderer != null && renderer.resizePending)) return false;
         if (!isMouseSource(ev)) return super.onGenericMotionEvent(ev);
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_MOVE
@@ -495,6 +777,7 @@ public class ClientGLSurface extends GLSurfaceView {
                 sendAbsoluteMotionMapped(ev.getX(), ev.getY());
                 lastMouseRawX = ev.getX();
                 lastMouseRawY = ev.getY();
+                lastMousePositionValid = true;
             }
             return true;
         }
@@ -514,6 +797,7 @@ public class ClientGLSurface extends GLSurfaceView {
     }
 
     private float lastMouseRawX = 0f, lastMouseRawY = 0f;
+    private boolean lastMousePositionValid = false;
 
     /** Emit a relative motion delta from a hardware-mouse event for pointer-lock. */
     private void sendHardwareMouseRelative(MotionEvent ev) {
@@ -524,17 +808,13 @@ public class ClientGLSurface extends GLSurfaceView {
             dx = ev.getX();
             dy = ev.getY();
         } else {
-            dx = ev.getX() - lastMouseRawX;
-            dy = ev.getY() - lastMouseRawY;
+            dx = lastMousePositionValid ? ev.getX() - lastMouseRawX : 0f;
+            dy = lastMousePositionValid ? ev.getY() - lastMouseRawY : 0f;
             lastMouseRawX = ev.getX();
             lastMouseRawY = ev.getY();
+            lastMousePositionValid = true;
         }
-        int rx = Math.round(dx);
-        int ry = Math.round(dy);
-        if (rx == 0 && ry == 0) return;
-        synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) parsec.clientSendMouseMotion(true, rx, ry);
-        }
+        sendRelativeMotion(dx, dy, 1f);
     }
 
     /** Handle a SOURCE_MOUSE touch event: position update + edge-triggered
@@ -547,6 +827,7 @@ public class ClientGLSurface extends GLSurfaceView {
             sendAbsoluteMotionMapped(ev.getX(), ev.getY());
             lastMouseRawX = ev.getX();
             lastMouseRawY = ev.getY();
+            lastMousePositionValid = true;
         }
 
         int now = ev.getButtonState();
@@ -631,8 +912,13 @@ public class ClientGLSurface extends GLSurfaceView {
                 // Stay in scroll mode until the LAST finger lifts — bouncing
                 // back to drag mid-gesture causes spurious clicks.
                 return true;
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL: {
+            case MotionEvent.ACTION_CANCEL:
+                cancelDirectPendingClick();
+                if (directLeftHeld) sendButton(false);
+                directLeftHeld = false;
+                twoFingerScroll = false;
+                return true;
+            case MotionEvent.ACTION_UP: {
                 if (twoFingerScroll) {
                     if (action == MotionEvent.ACTION_UP) maybeFireTwoFingerTap(ev);
                     twoFingerScroll = false;
@@ -677,7 +963,7 @@ public class ClientGLSurface extends GLSurfaceView {
                 // finger lands and turns this into a 2-finger scroll.
                 gestureStartCursorX = cursorX;
                 gestureStartCursorY = cursorY;
-                notifyCursor(true);
+                if (!relativeMouseMode) notifyCursor(true);
 
                 // Tap-tap-hold drag: if this DOWN follows a quick recent tap-up
                 // near the same spot, engage left-button drag for this gesture.
@@ -705,10 +991,12 @@ public class ClientGLSurface extends GLSurfaceView {
                 // Restore the cursor to where the gesture started so the brief
                 // one-finger drift before finger 2 landed doesn't leak through
                 // to the host as a small mouse move.
-                cursorX = gestureStartCursorX;
-                cursorY = gestureStartCursorY;
-                sendAbsoluteMotionMapped(cursorX, cursorY);
-                notifyCursor(true);
+                if (!relativeMouseMode) {
+                    cursorX = gestureStartCursorX;
+                    cursorY = gestureStartCursorY;
+                    sendAbsoluteMotionMapped(cursorX, cursorY);
+                    notifyCursor(true);
+                }
                 beginTwoFingerScroll(ev);
                 return true;
             }
@@ -738,10 +1026,10 @@ public class ClientGLSurface extends GLSurfaceView {
                     }
                 } else if (relativeMouseMode) {
                     // Pointer-lock: emit relative deltas, host owns the cursor.
-                    sendRelativeMotion(dx, dy);
+                    sendRelativeMotion(dx, dy, sensitivity);
                 } else {
-                    cursorX = clamp(cursorX + dx * sensitivity, 0, surfaceWidth - 1);
-                    cursorY = clamp(cursorY + dy * sensitivity, 0, surfaceHeight - 1);
+                    cursorX = clamp(cursorX + dx * sensitivity, 0, getWidth() - 1);
+                    cursorY = clamp(cursorY + dy * sensitivity, 0, getHeight() - 1);
                     sendAbsoluteMotionMapped(cursorX, cursorY);
                     notifyCursor(true);
                 }
@@ -868,23 +1156,31 @@ public class ClientGLSurface extends GLSurfaceView {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
-    /**
-     * Absolute mouse motion in Parsec's SDK is interpreted in the client-window
-     * coordinate space configured via ParsecClientSetDimensions — NOT the host's
-     * native desktop resolution. Parsec handles the host-side mapping internally,
-     * so we just forward the raw client coordinates to get 1:1 behaviour.
-     */
+    /** View 缩放/平移由 Android 逆变换；视频旋转仅转正纹理，此处按实际可见视口正向映射到 SDK。 */
     private void sendAbsoluteMotionMapped(float clientX, float clientY) {
-        int w = surfaceWidth > 0 ? surfaceWidth : 1;
-        int h = surfaceHeight > 0 ? surfaceHeight : 1;
-        int ix = (int) clamp(clientX, 0, w - 1);
-        int iy = (int) clamp(clientY, 0, h - 1);
-        sendAbsoluteMotion(ix, iy);
-    }
-
-    private void sendAbsoluteMotion(int x, int y) {
         synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) parsec.clientSendMouseMotion(false, x, y);
+            int viewWidth = getWidth();
+            int viewHeight = getHeight();
+            if (!parsecAlive || parsec == null || (renderer != null && renderer.resizePending)
+                    || surfaceWidth <= 0 || surfaceHeight <= 0 || viewWidth <= 0 || viewHeight <= 0) return;
+            viewportLayout.viewWidth = viewWidth;
+            viewportLayout.viewHeight = viewHeight;
+            viewportLayout.bufferWidth = surfaceWidth;
+            viewportLayout.bufferHeight = surfaceHeight;
+            viewportLayout.glViewportX = glViewportX;
+            viewportLayout.glViewportY = glViewportY;
+            viewportLayout.glViewportWidth = glViewportWidth;
+            viewportLayout.glViewportHeight = glViewportHeight;
+            viewportLayout.quarterTurns = videoQuarterTurns;
+            mappedInput[0] = clientX;
+            mappedInput[1] = clientY;
+            VideoRotation.mapViewPointToSdk(mappedInput, viewportLayout);
+            int ix = (int) mappedInput[0];
+            int iy = (int) mappedInput[1];
+            if (inputDiagnosticEnabled && inputDiagnosticSample) {
+                recordInputDiagnostic("absolute local=" + clientX + "," + clientY + " sdk=" + ix + "," + iy);
+            }
+            parsec.clientSendMouseMotion(false, ix, iy);
         }
     }
 
@@ -904,6 +1200,9 @@ public class ClientGLSurface extends GLSurfaceView {
         if (trackpadListener == null) return;
         final float x = cursorX;
         final float y = cursorY;
+        if (inputDiagnosticEnabled && inputDiagnosticSample) {
+            recordInputDiagnostic("overlay local=" + x + "," + y + " visible=" + visible);
+        }
         post(new Runnable() {
             @Override public void run() {
                 if (trackpadListener != null) trackpadListener.onTrackpadCursorChanged(x, y, visible);
