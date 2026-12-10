@@ -37,7 +37,16 @@ newer tag is available. It can be skipped per-version from the prompt.
 
 ## Features
 
-- **Touchpad and direct-touch input modes** with a draggable cursor
+- **Touchpad and direct-touch input modes** with a draggable cursor. Touchpad
+  movement stays inside the video area; finger lift sends the final position
+  before releasing a drag. Audio playback runs independently of video and input.
+- **Host cursor display** (**仅显示被控机光标**) is on by default.
+  Enable Windows **Display pointer trails** on the host (`main.cpl` →
+  **Pointer Options**, shortest trail). The app hides its local pointer;
+  touchpad gestures send relative movement without estimating the host position.
+  The visible cursor comes from the video, including its streaming delay.
+  This option requires host setup; the public SDK does not report continuous
+  host cursor positions. Disable it to restore the local cursor.
 - **Pill-shaped on-screen mouse-button row** (L / M / R) with press-and-hold
   semantics for click-and-drag and middle-button scroll. The row is freely
   draggable; position persists across sessions

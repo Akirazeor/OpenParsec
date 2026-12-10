@@ -18,11 +18,31 @@ ACTIVITY = ROOT / "app/src/main/java/com/example/parsecdemo/ParsecActivity.java"
 
 FIXTURES = {
     "android/content/Context.java": "package android.content; public class Context {}",
+    "android/os/Looper.java": """
+        package android.os;
+        public class Looper {
+            private static final Thread UI_THREAD=Thread.currentThread();
+            private static final Looper MAIN=new Looper();
+            public static Looper getMainLooper() { return MAIN; }
+            public static Looper myLooper() { return Thread.currentThread()==UI_THREAD?MAIN:null; }
+        }
+    """,
     "android/view/InputDevice.java": """
         package android.view;
         public class InputDevice {
             public static final int SOURCE_MOUSE = 0x2002;
             public static final int SOURCE_MOUSE_RELATIVE = 0x20004;
+        }
+    """,
+    "android/view/PointerIcon.java": """
+        package android.view;
+        import android.content.Context;
+        public class PointerIcon {
+            public static final int TYPE_NULL=0;
+            private final int type;
+            private PointerIcon(int type) { this.type=type; }
+            public static PointerIcon getSystemIcon(Context context,int type) { return new PointerIcon(type); }
+            public int getType() { return type; }
         }
     """,
     "android/view/MotionEvent.java": """
@@ -200,6 +220,14 @@ FIXTURES = {
             private Matrix matrix;
             private final List<Runnable> delayed = new ArrayList<>();
             public boolean available;
+            public boolean queuePosts;
+            private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> posted =
+                new java.util.concurrent.ConcurrentLinkedQueue<>();
+            public int pendingPostsForTest() { return posted.size(); }
+            public void flushPostsForTest() {
+                Runnable next;
+                while ((next=posted.poll())!=null) next.run();
+            }
             public TextureView(Context c) { context=c; }
             public Context getContext() { return context; }
             public int getWidth() { return width; }
@@ -212,7 +240,10 @@ FIXTURES = {
                 delayed.clear();
                 for (Runnable r : copy) r.run();
             }
-            public boolean post(Runnable r) { r.run(); return true; }
+            public boolean post(Runnable r) {
+                if (queuePosts) posted.add(r); else r.run();
+                return true;
+            }
             public boolean postDelayed(Runnable r,long ms) { delayed.add(r); return true; }
             public boolean removeCallbacks(Runnable r) { return delayed.remove(r); }
             public boolean onTouchEvent(MotionEvent e) { return false; }
@@ -227,6 +258,9 @@ FIXTURES = {
             public void setScaleY(float v) {}
             public void setTranslationX(float v) {}
             public void setTranslationY(float v) {}
+            private android.view.PointerIcon pointerIcon;
+            public void setPointerIcon(android.view.PointerIcon icon) { pointerIcon=icon; }
+            public android.view.PointerIcon getPointerIcon() { return pointerIcon; }
         }
     """,
     "parsec/bindings/Parsec.java": """
@@ -243,6 +277,8 @@ FIXTURES = {
             public boolean inBounds=false;
             public boolean awaitingFirstFrame=false;
             public long pendingCursorPos=-1L;
+            public volatile boolean cursorRelative;
+            public boolean clientGetCursorRelative() { return cursorRelative; }
             public void setHostFrame(int fw,int fh) {
                 awaitingFirstFrame=false;
                 frameWidth=fw; frameHeight=fh; updateViewport();
@@ -262,7 +298,15 @@ FIXTURES = {
                 vpX=(width-vpW)*0.5f; vpY=(height-vpH)*0.5f;
             }
             public void clientSetDimensions(int w,int h) { width=w; height=h; updateViewport(); }
-            public void clientPollAudio() {}
+            public final java.util.concurrent.CountDownLatch audioEntered=new java.util.concurrent.CountDownLatch(1);
+            public final java.util.concurrent.Semaphore audioRelease=new java.util.concurrent.Semaphore(0);
+            public volatile boolean blockAudio;
+            public void clientPollAudio() {
+                if (blockAudio) {
+                    audioEntered.countDown();
+                    audioRelease.acquireUninterruptibly();
+                }
+            }
             public void clientPollEvents() {}
             public void clientGLRenderFrame() {
                 android.opengl.EGLSurface surface=android.opengl.EGL14.current.get();
@@ -409,6 +453,213 @@ FIXTURES = {
                     t.s.flushDelayedForTest(); t.p.events.clear();
                     t.s.onTouchEvent(event(MotionEvent.ACTION_CANCEL,110,910));
                     equal(List.of("button:1,false"),t.p.events);
+                });
+                check("trackpad sends the lift endpoint before releasing drag",()->{
+                    Session t=new Session(1024,512,1024,512);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,140,120));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,155,125));
+                    equal(List.of("absolute:552,276","absolute:567,281","button:1,false"),t.p.events);
+                });
+                check("direct drag sends the lift endpoint before button release",()->{
+                    Session t=new Session();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.flushDelayedForTest(); t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,140,920));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,155,925));
+                    equal(List.of("absolute:140,920","absolute:155,925","button:1,false"),t.p.events);
+                });
+                check("audio backpressure cannot stall mouse input or video",()->{
+                    Session t=new Session(1600,900,1600,900);
+                    t.p.blockAudio=true;
+                    Thread renderer=startRenderer(t);
+                    Thread input=null;
+                    try {
+                        if (!t.p.audioEntered.await(1,TimeUnit.SECONDS))
+                            throw new AssertionError("audio pump did not start");
+                        var sent=new java.util.concurrent.CountDownLatch(1);
+                        input=new Thread(()->{ hover(t,700,400); sent.countDown(); });
+                        input.start();
+                        if (!sent.await(200,TimeUnit.MILLISECONDS))
+                            throw new AssertionError("mouse send waits for blocked audio playback");
+                        frame(t);
+                        EGL14.nextFrame.release();
+                        if (EGL14.frames.poll(200,TimeUnit.MILLISECONDS)==null)
+                            throw new AssertionError("video waits for blocked audio playback");
+                    } catch (InterruptedException e) { throw new AssertionError(e); }
+                    finally {
+                        t.p.blockAudio=false; t.p.audioRelease.release();
+                        if (input!=null) {
+                            try { input.join(1000); }
+                            catch (InterruptedException e) { throw new AssertionError(e); }
+                        }
+                        stopRenderer(t,renderer);
+                    }
+                });
+                check("detaching waits for active audio before SDK disposal",()->{
+                    Session t=new Session(1600,900,1600,900);
+                    t.p.blockAudio=true;
+                    Thread renderer=startRenderer(t);
+                    Thread detach=null;
+                    try {
+                        if (!t.p.audioEntered.await(1,TimeUnit.SECONDS))
+                            throw new AssertionError("audio pump did not start");
+                        var started=new java.util.concurrent.CountDownLatch(1);
+                        var detached=new java.util.concurrent.CountDownLatch(1);
+                        detach=new Thread(()->{
+                            started.countDown(); t.s.setParsec(null); detached.countDown();
+                        });
+                        detach.start();
+                        if (!started.await(1,TimeUnit.SECONDS))
+                            throw new AssertionError("detachment did not start");
+                        if (detached.await(50,TimeUnit.MILLISECONDS))
+                            throw new AssertionError("SDK detached while audio still uses it");
+                        t.p.blockAudio=false; t.p.audioRelease.release();
+                        if (!detached.await(1,TimeUnit.SECONDS))
+                            throw new AssertionError("detachment did not finish");
+                    } catch (InterruptedException e) { throw new AssertionError(e); }
+                    finally {
+                        t.p.blockAudio=false; t.p.audioRelease.release();
+                        if (detach!=null) {
+                            try { detach.join(1000); }
+                            catch (InterruptedException e) { throw new AssertionError(e); }
+                        }
+                        stopRenderer(t,renderer);
+                    }
+                });
+                check("queued cursor notice keeps the latest position and visibility",()->{
+                    Session t=new Session(1024,512,1024,512);
+                    List<String> cursorEvents=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,visible)->cursorEvents.add(x+","+y+","+visible));
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1); t.s.queuePosts=true;
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t);
+                        equal(1,t.s.pendingPostsForTest());
+                        cursorEvents.clear();
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,140,120));
+                        equal("552.0,276.0,true",cursorEvents.get(cursorEvents.size()-1));
+                        equal(1,t.s.pendingPostsForTest());
+                        t.s.setRelativeMouseMode(true);
+                        t.s.flushPostsForTest();
+                        equal("552.0,276.0,false",cursorEvents.get(cursorEvents.size()-1));
+                    } finally {
+                        t.s.queuePosts=false;
+                        stopRenderer(t,renderer);
+                    }
+                });
+                check("host cursor touchpad sends relative lift endpoint before releasing drag",()->{
+                    Session t=new Session(1024,512,1024,512);
+                    List<Boolean> visible=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,on)->visible.add(on));
+                    t.s.setRemoteCursorMode(true);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    equal(android.view.PointerIcon.TYPE_NULL,t.s.getPointerIcon().getType());
+                    t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,100));
+                    equal(List.of("button:1,true","button:1,false"),t.p.events);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,140,120));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,155,125));
+                    equal(List.of("relative:40,20","relative:15,5","button:1,false"),t.p.events);
+                    if (visible.contains(true)) throw new AssertionError("local cursor visible: "+visible);
+                });
+                check("host cursor survives video rotation resize mode events and reconnect without warps",()->{
+                    for (int q=0;q<4;q++) {
+                        for (boolean portrait:List.of(false,true)) {
+                            Session t=new Session(portrait?1080:2344,portrait?2344:1080,
+                                    portrait?1080:2344,portrait?2344:1080);
+                            t.p.setHostFrame(q%2==0?1920:1080,q%2==0?1080:1920);
+                            List<Boolean> visible=new java.util.ArrayList<>();
+                            t.s.setTrackpadListener((x,y,on)->visible.add(on));
+                            t.s.setRemoteCursorMode(true); t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                            t.s.setVideoQuarterTurns(q); t.p.wireEvents.clear();
+                            Thread renderer=startRenderer(t);
+                            try {
+                                frame(t);
+                                t.s.resetZoom(); t.s.setTrackpadMode(true);
+                                t.s.resetTouchState();
+                                t.s.layoutForTest(portrait?2344:1080,portrait?1080:2344);
+                                t.s.resizeForTest(t.s.getWidth(),t.s.getHeight());
+                                EGL14.nextFrame.release(); frame(t);
+                                t.p.cursorRelative=true;
+                                EGL14.nextFrame.release(); frame(t);
+                                t.p.cursorRelative=false; t.p.emitHostCursor(700,300);
+                                EGL14.nextFrame.release(); frame(t);
+                                for (String e:t.p.wireEvents) {
+                                    if (e.startsWith("wire:") || e.startsWith("relative:"))
+                                        throw new AssertionError("unexpected pointer warp: "+e);
+                                }
+                                t.p.wireEvents.clear();
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,10100,10100));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,10099,10099));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_UP,10099,10099));
+                                equal(List.of("relative:10000,10000","relative:-1,-1"),t.p.wireEvents);
+                                t.s.setParsec(null);
+                                Parsec next=new Parsec(); t.s.setParsec(next); t.s.setTrackpadMode(true);
+                                next.events.clear();
+                                EGL14.nextFrame.release(); frame(next);
+                                equal(List.of(),next.events);
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,80,105));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_UP,80,105));
+                                equal(List.of("relative:-20,5"),next.events);
+                                if (visible.contains(true))
+                                    throw new AssertionError("local cursor revived: "+visible);
+                            } finally { stopRenderer(t,renderer); }
+                        }
+                    }
+                });
+                check("host cursor two finger scroll never restores an estimated absolute position",()->{
+                    Session t=new Session(1024,512,1024,512);
+                    t.s.setRemoteCursorMode(true); t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,104,100));
+                    t.s.onTouchEvent(fingers(MotionEvent.ACTION_POINTER_DOWN,104,100));
+                    t.s.onTouchEvent(fingers(MotionEvent.ACTION_MOVE,104,116));
+                    t.s.onTouchEvent(fingers(MotionEvent.ACTION_POINTER_UP,104,116));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,104,116));
+                    equal(List.of("relative:4,0","wheel:0,4"),t.p.events);
+                });
+                check("switching cursor display cancels held drag and restores local pointer",()->{
+                    Session t=new Session(1024,512,1024,512);
+                    List<Boolean> visible=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,on)->visible.add(on));
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,100));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                    t.p.events.clear(); visible.clear();
+                    t.s.setRemoteCursorMode(true);
+                    equal(List.of("button:1,false","button:2,false","button:3,false"),t.p.events);
+                    t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,100));
+                    t.s.setRemoteCursorMode(true);
+                    equal(List.of(),t.p.events);
+                    if (visible.contains(true)) throw new AssertionError("local cursor visible: "+visible);
+                    t.s.setRemoteCursorMode(false);
+                    equal(List.of("button:1,false","button:2,false","button:3,false","absolute:512,256"),t.p.events);
+                    equal(null==t.s.getPointerIcon(),true);
+                    equal(true,visible.get(visible.size()-1));
+                });
+                check("host cursor display preserves direct touch targeting without local arrow",()->{
+                    Session t=new Session();
+                    List<Boolean> visible=new java.util.ArrayList<>();
+                    t.s.setTrackpadListener((x,y,on)->visible.add(on));
+                    t.s.setRemoteCursorMode(true); t.p.events.clear();
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,900));
+                    t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,900));
+                    equal(List.of("absolute:100,900","button:1,true","button:1,false"),t.p.events);
+                    if (visible.contains(true)) throw new AssertionError("local cursor visible: "+visible);
                 });
                 check("local view maps to actual EGL surface pixels",()->{
                     Session t=new Session(1200,800,600,400);
@@ -564,7 +815,7 @@ FIXTURES = {
                         equal(List.of("wheel:4,-6"),t.p.events);
                     });
                 }
-                check("OnePlus PLZ110 sideways 1080x1920 stream rotated 90 aligns left half and overflows right half seamlessly",()->{
+                check("rotated portrait stream preserves input axes across the SDK boundary",()->{
                     Session t=new Session(2344,1080,2344,1080);
                     t.p.awaitingFirstFrame=true;
                     t.s.setVideoQuarterTurns(1);
@@ -608,10 +859,7 @@ FIXTURES = {
                             "wire:768,540,in=true",
                             "wire:768,270,in=true",
                             "wire:768,1079,in=true"),t.p.wireEvents);
-                        // Cross seam into right 44%: from (980,1079) right +849 to (1829,1079) (deskX=1617),
-                        // then up -1067 to (1829,12), then drag into right black bar (2300,12) -> zero extra delta,
-                        // then return left -1000 to (1300,12) -> still right of seam (deskX=1088),
-                        // then left -200 to (1100,12) -> re-locks pure absolute (888, 12)!
+                        // 黑边不累计进触控板位置，终点限制在可见画面的最后一个像素。
                         t.p.wireEvents.clear();
                         t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
                         t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,1349,500));
@@ -621,35 +869,30 @@ FIXTURES = {
                         t.s.onTouchEvent(event(MotionEvent.ACTION_UP,1820,-567));
                         t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
                         t.s.onTouchEvent(event(MotionEvent.ACTION_UP,500,500));
-                        // Seam anchor at (1080,1079) + overflow +537 -> 1617, then up -1067, then right +303 to 2132 (black bar clamps!)
+                        // 锚点 (1080,1079) 加相对位移到右边缘 (1919,12)。
                         equal(List.of(
                             "wire:1080,1079,in=true",
                             "relative:537,0",
                             "relative:0,-1067",
-                            "relative:303,0",
+                            "relative:302,0",
                             "button:1,true",
                             "button:1,false"),t.p.wireEvents);
-                        // Stale in-flight CLIENT_EVENT_CURSOR immediately after ACTION_UP must NOT snap cursor back;
-                        // a newer event overwrites it and applies only after settle window elapses!
+                        equal("2131.0,12.0,true",cursorEvents.get(cursorEvents.size()-1));
+                        // 桌面下的模式事件不是持续位置反馈，不得将本地光标回拉。
                         cursorEvents.clear();
-                        t.p.emitHostCursor(1300,223); // stale mid-swipe echo arriving right after ACTION_UP
+                        t.p.emitHostCursor(1300,223);
+                        EGL14.nextFrame.release();
+                        frame(t);
+                        t.p.emitHostCursor(1618,223);
                         EGL14.nextFrame.release();
                         frame(t);
                         equal(List.of(),cursorEvents);
-                        t.p.emitHostCursor(1618,223); // final settled host position (1618, 11) -> local (1830, 11)
-                        EGL14.nextFrame.release();
-                        frame(t);
-                        equal(List.of(),cursorEvents);
-                        sleepMs(120);
-                        EGL14.nextFrame.release();
-                        frame(t);
-                        equal(List.of("1830.0,11.0,true"),cursorEvents);
                         // Returning across seam to left half re-locks pure absolute immediately (zero drift).
                         t.p.wireEvents.clear();
                         t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,1000,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,100,500)); // 1830 - 900 = 930 -> deskX = 718
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,100,500));
                         t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,500));
-                        equal(List.of("wire:718,11,in=true"),t.p.wireEvents);
+                        equal(List.of("wire:1019,12,in=true"),t.p.wireEvents);
                         // Hardware mouse hover & direct taps across both halves work seamlessly:
                         t.p.wireEvents.clear();
                         hover(t,212,0);     // desktop top-left -> wire (0, 1)
@@ -685,44 +928,75 @@ FIXTURES = {
                         equal(List.of("button:1,true","button:1,false"),next.wireEvents);
                     } finally { stopRenderer(t,renderer); }
                 });
-                check("pending host cursor cancels on new move and resets overflow zone when crossing left",()->{
-                    Session t=new Session(2344,1080,2344,1080);
-                    t.p.setHostFrame(1080,1920);
-                    t.s.setVideoQuarterTurns(1);
-                    List<String> cursorEvents=new java.util.ArrayList<>();
-                    t.s.setTrackpadListener((x,y,visible)->cursorEvents.add(x+","+y+","+visible));
-                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
-                    Thread renderer=startRenderer(t);
-                    try {
-                        frame(t);
-                        // Move into right overflow zone (1172 -> 1772, deskX=1560).
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,1100,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,1100,500));
-                        // Stale cursor arrives, then user starts moving again before settle -> must be discarded!
-                        t.p.emitHostCursor(1300,752);
-                        EGL14.nextFrame.release();
-                        frame(t);
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,520,500)); // 1772 -> 1792
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,520,500));
-                        cursorEvents.clear();
-                        sleepMs(120);
-                        EGL14.nextFrame.release();
-                        frame(t);
-                        equal(List.of(),cursorEvents);
-                        // Host cursor settles back in left half (960, 540) -> snaps local to (1172, 540)
-                        // and clears overflow zone so subsequent right-zone entry re-anchors cleanly.
-                        t.p.emitHostCursor(960,752);
-                        EGL14.nextFrame.release();
-                        frame(t);
-                        equal(List.of("1172.0,540.0,true"),cursorEvents);
-                        t.p.wireEvents.clear();
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,500,500));
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,900,500)); // 1172 -> 1572 (deskX=1360)
-                        t.s.onTouchEvent(event(MotionEvent.ACTION_UP,900,500));
-                        equal(List.of("wire:1080,540,in=true","relative:280,0"),t.p.wireEvents);
-                    } finally { stopRenderer(t,renderer); }
+                check("host cursor modes restore the exit position without desktop echoes",()->{
+                    for (int q=0;q<4;q++) {
+                        Session t=new Session(2344,1080,2344,1080);
+                        t.p.setHostFrame(q%2==0?1920:1080,q%2==0?1080:1920);
+                        t.s.setVideoQuarterTurns(q);
+                        List<String> cursorEvents=new java.util.ArrayList<>();
+                        final float[] cursor={0,0};
+                        t.s.setTrackpadListener((x,y,visible)->{
+                            cursor[0]=x; cursor[1]=y;
+                            cursorEvents.add(x+","+y+","+visible);
+                        });
+                        t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                        Thread renderer=startRenderer(t);
+                        try {
+                            frame(t); t.p.wireEvents.clear(); cursorEvents.clear();
+                            t.p.cursorRelative=true;
+                            EGL14.nextFrame.release(); frame(t);
+                            equal(true,t.s.isRelativeMouseMode());
+                            equal(false,cursorEvents.get(cursorEvents.size()-1).endsWith(",true"));
+                            MotionEvent delta=mouse(MotionEvent.ACTION_HOVER_MOVE,7,-4,0);
+                            delta.source=InputDevice.SOURCE_MOUSE_RELATIVE;
+                            t.s.onGenericMotionEvent(delta);
+                            equal(List.of("relative:7,-4"),t.p.wireEvents);
+                            t.p.cursorRelative=false;
+                            t.p.emitHostCursor(q%2==0?1830:1618,q%2==0?11:223);
+                            EGL14.nextFrame.release(); frame(t);
+                            equal(false,t.s.isRelativeMouseMode());
+                            near(1830f,cursor[0]); near(11f,cursor[1]);
+                            equal(true,cursorEvents.get(cursorEvents.size()-1).endsWith(",true"));
+                            cursorEvents.clear();
+                            t.p.emitHostCursor(0,0);
+                            EGL14.nextFrame.release(); frame(t);
+                            equal(List.of(),cursorEvents);
+                            t.p.cursorRelative=true;
+                            EGL14.nextFrame.release(); frame(t);
+                            t.p.cursorRelative=false;
+                            t.p.emitHostCursor(q%2==0?212:0,q%2==0?0:212);
+                            EGL14.nextFrame.release(); frame(t);
+                            near(212f,cursor[0]); near(0f,cursor[1]);
+                            equal(true,cursorEvents.get(cursorEvents.size()-1).endsWith(",true"));
+                        } finally { stopRenderer(t,renderer); }
+                    }
+                });
+                check("touchpad clamps to video edges and reverses without black-bar travel",()->{
+                    for (int q=0;q<4;q++) {
+                        for (boolean portrait:List.of(false,true)) {
+                            Session t=new Session(portrait?1080:2344,portrait?2344:1080,
+                                    portrait?1080:2344,portrait?2344:1080);
+                            t.p.setHostFrame(q%2==0?1920:1080,q%2==0?1080:1920);
+                            t.s.setVideoQuarterTurns(q);
+                            final float[] cursor={0,0};
+                            t.s.setTrackpadListener((x,y,visible)->{ cursor[0]=x; cursor[1]=y; });
+                            t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                            Thread renderer=startRenderer(t);
+                            try {
+                                frame(t);
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,10100,10100));
+                                near(portrait?1079:2131,cursor[0]);
+                                near(portrait?1475:1079,cursor[1]);
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,10099,10099));
+                                near(portrait?1078:2130,cursor[0]);
+                                near(portrait?1474:1078,cursor[1]);
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,-10099,-10099));
+                                near(portrait?0:212,cursor[0]);
+                                near(portrait?868:0,cursor[1]);
+                            } finally { stopRenderer(t,renderer); }
+                        }
+                    }
                 });
                 check("dynamic 16:10 1600x2560 rotated stream maps center and right overflow without hardcoded resolution",()->{
                     Session t=new Session(2344,1080,2344,1080);
@@ -793,6 +1067,7 @@ FIXTURES = {
                     t.p.setHostFrame(1080,1920);
                     t.s.setVideoQuarterTurns(1);
                     t.s.setTrackpadMode(true);
+                    t.p.cursorRelative=true;
                     t.s.setRelativeMouseMode(true);
                     List<Boolean> vis=new java.util.ArrayList<>();
                     t.s.setTrackpadListener((x,y,visible)->vis.add(visible));

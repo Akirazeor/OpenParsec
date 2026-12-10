@@ -92,9 +92,6 @@ public class ParsecActivity extends Activity {
     private long lastFpsSampleMs = 0L;
     private int currentFps = 0;
     private long ioTickCount = 0L;
-    /** Tracks the last relative-mode value pushed to the surface so we only
-     *  toggle the cursor view / mode on an actual change. */
-    private boolean lastRelativeMode = false;
 
     // ----- Auto-reconnect watchdog -----
     /** Looper handler that runs the health check on the main thread. */
@@ -498,7 +495,7 @@ public class ParsecActivity extends Activity {
         }
     }
 
-    // ===================== IO pump (cursor/rumble/clipboard/stats) =========
+    // ===================== IO pump (rumble/clipboard/stats) =================
 
     private void startIoPump() {
         if (ioHandler == null) ioHandler = new android.os.Handler(getMainLooper());
@@ -511,30 +508,16 @@ public class ParsecActivity extends Activity {
 
     private void stopIoPump() {
         if (ioHandler != null) ioHandler.removeCallbacks(ioPump);
-        // Drop relative mode so a paused/ended session doesn't leave the cursor hidden.
-        if (surface != null && lastRelativeMode) {
+        if (surface != null && surface.isRelativeMouseMode()) {
             surface.setRelativeMouseMode(false);
-            lastRelativeMode = false;
         }
     }
 
-    /** Fires every 100ms while connected. Consumes the C-side event state the
-     *  GL render thread accumulates (cursor pointer-lock mode, rumble, host
-     *  clipboard) and refreshes the stats HUD. */
+    /** 每 100ms 消费震动和剪贴板状态并更新统计；光标模式由渲染线程同步。 */
     private void tickIoPump() {
         if (isFinishing() || isDestroyed() || parsec == null) return;
         ioTickCount++;
 
-        // --- Relative (pointer-lock) cursor mode ---
-        boolean rel;
-        try { rel = parsec.clientGetCursorRelative(); }
-        catch (Throwable t) { rel = false; }
-        if (rel != lastRelativeMode) {
-            lastRelativeMode = rel;
-            if (surface != null) surface.setRelativeMouseMode(rel);
-            // In pointer-lock the host draws its own cursor; hide ours.
-            if (rel && cursorView != null) cursorView.setVisibility(View.GONE);
-        }
 
         // --- Controller rumble (host -> client) ---
         try {
@@ -1274,6 +1257,7 @@ public class ParsecActivity extends Activity {
 
     private void applySettingsToSurface() {
         if (surface == null) return;
+        surface.setRemoteCursorMode(settings.remoteCursorMode());
         surface.setVideoQuarterTurns(settings.videoQuarterTurns());
         surface.setTrackpadMode(settings.isTouchpadMode());
         surface.setSensitivity(settings.mouseSensitivity());

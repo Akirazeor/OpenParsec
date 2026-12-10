@@ -9,9 +9,11 @@ import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
+import android.os.Looper;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.ScaleGestureDetector;
 import android.view.TextureView;
 import android.widget.Toast;
@@ -27,6 +29,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
     private Parsec parsec;
     private final Object parsecLock = new Object();
+    private final Object audioLock = new Object();
     private volatile boolean parsecAlive = false;
 
     private volatile int surfaceWidth = 0;
@@ -37,17 +40,12 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private int glViewportHeight = 0;
     private boolean viewportSynced = false;
     private boolean inRightOverflowZone = false;
-    private boolean hasPendingHostCursor = false;
-    private int pendingHostCursorX = 0;
-    private int pendingHostCursorY = 0;
     private float lastOverflowDeskX = 0f;
     private float lastOverflowDeskY = 0f;
-    private long lastOverflowSendNs = 0L;
     private volatile int videoQuarterTurns;
     private static final int CURSOR_NOTICE_NONE = 0;
     private static final int CURSOR_NOTICE_HIDE = 1;
     private static final int CURSOR_NOTICE_SHOW = 2;
-    private static final long OVERFLOW_SYNC_SETTLE_NS = 100_000_000L;
     private final Matrix videoMatrix = new Matrix();
     private final float[] videoMatrixValues = new float[9];
     private final float[] mappedInput = new float[2];
@@ -66,6 +64,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private float inputDiagnosticLastX, inputDiagnosticLastY;
 
     private volatile boolean trackpadMode = true;
+    private volatile boolean remoteCursorMode;
     private float sensitivity = 1.6f;
     private float relAccumX = 0f;
     private float relAccumY = 0f;
@@ -165,6 +164,19 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
 
     private TrackpadListener trackpadListener;
+    private final java.util.concurrent.atomic.AtomicBoolean cursorNoticePosted =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final Runnable cursorNotice = () -> {
+        cursorNoticePosted.set(false);
+        dispatchCursorNotice();
+    };
+
+    private void dispatchCursorNotice() {
+        if (trackpadListener != null) {
+            trackpadListener.onTrackpadCursorChanged(cursorX, cursorY,
+                    parsecAlive && shouldShowLocalCursor());
+        }
+    }
 
     public ClientGLSurface(Context context) {
         super(context);
@@ -261,14 +273,16 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
     public void setParsec(Parsec parsec) {
         resetTouchState();
-        synchronized (parsecLock) {
-            this.parsec = parsec;
-            this.parsecAlive = parsec != null;
-            this.viewportSynced = false;
-            clearOverflowStateLocked();
-            if (parsecAlive && surfaceWidth > 0 && surfaceHeight > 0
-                    && (renderer == null || !renderer.resizePending)) {
-                parsec.clientSetDimensions(surfaceWidth, surfaceHeight);
+        synchronized (audioLock) {
+            synchronized (parsecLock) {
+                this.parsec = parsec;
+                this.parsecAlive = parsec != null;
+                this.viewportSynced = false;
+                clearOverflowStateLocked();
+                if (parsecAlive && surfaceWidth > 0 && surfaceHeight > 0
+                        && (renderer == null || !renderer.resizePending)) {
+                    parsec.clientSetDimensions(surfaceWidth, surfaceHeight);
+                }
             }
         }
         if (parsec != null) startRenderer();
@@ -281,7 +295,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     public void setTrackpadMode(boolean enabled) {
         this.trackpadMode = enabled;
         resetRelativeAccumulator();
-        if (!enabled || relativeMouseMode) {
+        if (!shouldShowLocalCursor()) {
             notifyCursor(false);
             return;
         }
@@ -293,8 +307,19 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         }
     }
 
+    /** 远端光标须由主机画进视频；触控板只发相对位移，不维护预测位置。 */
+    public void setRemoteCursorMode(boolean enabled) {
+        synchronized (parsecLock) {
+            if (remoteCursorMode == enabled) return;
+            remoteCursorMode = enabled;
+        }
+        resetTouchState();
+        setPointerIcon(enabled ? PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_NULL) : null);
+        notifyCursor(shouldShowLocalCursor());
+    }
+
     private boolean shouldShowLocalCursor() {
-        return trackpadMode && !relativeMouseMode;
+        return trackpadMode && !relativeMouseMode && !remoteCursorMode;
     }
 
     private void resetRelativeAccumulator() {
@@ -310,7 +335,6 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
     private void clearOverflowStateLocked() {
         inRightOverflowZone = false;
-        hasPendingHostCursor = false;
     }
 
     public boolean isTrackpadMode() { return trackpadMode; }
@@ -412,6 +436,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                     + ", EGL=" + surfaceWidth + "x" + surfaceHeight
                     + ", videoRotation=" + videoQuarterTurns * 90
                     + ", touchpad=" + trackpadMode + ", relative=" + relativeMouseMode
+                    + ", remoteCursor=" + remoteCursorMode
                     + ", sensitivity=" + sensitivity
                     + "\nvideoMatrix=" + java.util.Arrays.toString(videoMatrixValues);
         }
@@ -558,6 +583,25 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         volatile boolean stopping;
         volatile boolean resizePending = true;
         boolean releaseTexture;
+        final Thread audioThread = new Thread(this::pumpAudio, "ParsecAudio");
+
+        private void pumpAudio() {
+            while (!stopping && !Thread.currentThread().isInterrupted()) {
+                // 音频播放可等待设备缓冲区；输入和视频不持有这把生命周期锁。
+                synchronized (audioLock) {
+                    Parsec audioClient;
+                    synchronized (parsecLock) {
+                        audioClient = parsecAlive ? parsec : null;
+                    }
+                    if (audioClient != null) audioClient.clientPollAudio();
+                }
+                try {
+                    Thread.sleep(2);
+                } catch (InterruptedException interrupted) {
+                    return;
+                }
+            }
+        }
 
         VideoRenderer(SurfaceTexture texture) {
             super("ParsecVideo");
@@ -595,6 +639,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                 checkEgl(context != EGL14.EGL_NO_CONTEXT, "eglCreateContext");
                 int[] dimensions = new int[2];
                 int[] diagnosticViewport = new int[4];
+                audioThread.start();
                 while (!stopping) {
                     int cursorNotice = CURSOR_NOTICE_NONE;
                     float noticeX = 0f;
@@ -640,16 +685,11 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                                 clearOverflowStateLocked();
                                 glClient.clientSetDimensions(surfaceWidth, surfaceHeight);
                             }
-                            parsec.clientPollAudio();
                             parsec.clientPollEvents();
                             parsec.clientGLRenderFrame();
                             GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, diagnosticViewport, 0);
-                            cursorNotice = updateViewportAndSyncLocked(diagnosticViewport);
                             long hostCursor = parsec.clientPollCursorPosition();
-                            if (hostCursor != -1L) {
-                                recordHostCursorPositionLocked(hostCursor);
-                            }
-                            cursorNotice = applyPendingHostCursorLocked(cursorNotice);
+                            cursorNotice = updateViewportAndSyncLocked(diagnosticViewport, hostCursor);
                             noticeX = cursorX;
                             noticeY = cursorY;
                             if (inputDiagnosticEnabled && inputDiagnosticViewportPending) {
@@ -678,6 +718,12 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                     post(() -> Toast.makeText(getContext(), "视频渲染失败，请重新连接", Toast.LENGTH_LONG).show());
                 }
             } finally {
+                audioThread.interrupt();
+                try {
+                    audioThread.join();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
                 if (current) {
                     synchronized (parsecLock) {
                         // shutdown 后 SDK 可能已销毁，不能再使用旧客户端的指针。
@@ -706,9 +752,11 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     public void shutdown() {
         renderPaused = true;
         if (renderer != null) renderer.stopping = true;
-        synchronized (parsecLock) {
-            parsecAlive = false;
-            parsec = null;
+        synchronized (audioLock) {
+            synchronized (parsecLock) {
+                parsecAlive = false;
+                parsec = null;
+            }
         }
     }
 
@@ -807,11 +855,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private volatile long framesRendered = 0;
     public long framesRenderedSnapshot() { return framesRendered; }
 
-    /** When true, the host has requested relative (pointer-lock / FPS) mouse
-     *  mode: touch + hardware-mouse movement is sent as signed deltas via
-     *  clientSendMouseMotion(true, dx, dy) instead of absolute coordinates,
-     *  and the local cursor is hidden (the host draws its own). Toggled by the
-     *  activity's IO pump from Parsec.clientGetCursorRelative(). */
+    /** 主机请求相对输入时发送有符号增量并隐藏本地光标；模式与位置在同一渲染帧同步。 */
     private volatile boolean relativeMouseMode = false;
     public void setRelativeMouseMode(boolean on) {
         this.relativeMouseMode = on;
@@ -984,6 +1028,13 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                     if (action == MotionEvent.ACTION_UP) maybeFireTwoFingerTap(ev);
                     twoFingerScroll = false;
                 } else if (directLeftHeld) {
+                    float x = ev.getX();
+                    float y = ev.getY();
+                    if (x != cursorX || y != cursorY) {
+                        cursorX = x;
+                        cursorY = y;
+                        sendAbsoluteMotionMapped(x, y);
+                    }
                     sendButton(false);
                     directLeftHeld = false;
                 } else if (directPendingClick != null) {
@@ -1007,6 +1058,37 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (directPendingClick != null) {
             removeCallbacks(directPendingClick);
             directPendingClick = null;
+        }
+    }
+
+    private void moveTrackpad(MotionEvent ev) {
+        float dx = ev.getX() - lastX;
+        float dy = ev.getY() - lastY;
+        lastX = ev.getX();
+        lastY = ev.getY();
+        if (dx == 0f && dy == 0f) return;
+        if (scrollMode) {
+            scrollAccum += dy;
+            int ticks = (int) (scrollAccum / SCROLL_PX_PER_TICK);
+            if (ticks != 0) {
+                scrollAccum -= ticks * SCROLL_PX_PER_TICK;
+                sendWheel(0, scaledTick(ticks));
+            }
+        } else if (relativeMouseMode || remoteCursorMode) {
+            sendRelativeMotion(dx, dy, sensitivity);
+        } else {
+            float nextX;
+            float nextY;
+            synchronized (parsecLock) {
+                fillViewportLayoutLocked(getWidth(), getHeight());
+                mappedInput[0] = cursorX + dx * sensitivity;
+                mappedInput[1] = cursorY + dy * sensitivity;
+                VideoRotation.clampViewPointToVideo(mappedInput, viewportLayout);
+                cursorX = nextX = mappedInput[0];
+                cursorY = nextY = mappedInput[1];
+                sendAbsoluteMotionMappedLocked(nextX, nextY);
+            }
+            notifyCursorAt(nextX, nextY, true);
         }
     }
 
@@ -1084,34 +1166,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                     if (pointers >= 2) updateTwoFingerScroll(ev);
                     return true;
                 }
-                float dx = ev.getX() - lastX;
-                float dy = ev.getY() - lastY;
-                lastX = ev.getX();
-                lastY = ev.getY();
-                if (scrollMode) {
-                    // Middle-button scroll mode: vertical drag → wheel ticks.
-                    scrollAccum += dy;
-                    int ticks = (int) (scrollAccum / SCROLL_PX_PER_TICK);
-                    if (ticks != 0) {
-                        scrollAccum -= ticks * SCROLL_PX_PER_TICK;
-                        // Parsec wheel: positive y = scroll down (SDK header).
-                        sendWheel(0, scaledTick(ticks));
-                    }
-                } else if (relativeMouseMode) {
-                    // Pointer-lock: emit relative deltas, host owns the cursor.
-                    sendRelativeMotion(dx, dy, sensitivity);
-                } else {
-                    float nextX;
-                    float nextY;
-                    synchronized (parsecLock) {
-                        nextX = clamp(cursorX + dx * sensitivity, 0, getWidth() - 1);
-                        nextY = clamp(cursorY + dy * sensitivity, 0, getHeight() - 1);
-                        cursorX = nextX;
-                        cursorY = nextY;
-                        sendAbsoluteMotionMappedLocked(nextX, nextY);
-                    }
-                    notifyCursorAt(nextX, nextY, true);
-                }
+                moveTrackpad(ev);
                 return true;
             }
             case MotionEvent.ACTION_POINTER_UP: {
@@ -1132,6 +1187,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                     twoFingerScroll = false;
                     return true;
                 }
+                // 抬手事件也可能携带最后一段位移，必须在松键或点击前发送。
+                if (!scrollMode) moveTrackpad(ev);
                 if (tapTapHoldDragActive) {
                     sendButton(false);
                     tapTapHoldDragActive = false;
@@ -1235,18 +1292,22 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
-    /** 首帧有效视口就绪或视口变更时同步主机光标，并为相对触控板预热 SDK 的 inBounds 点击门槛。 */
-    private int updateViewportAndSyncLocked(int[] viewport) {
-        if (!isValidViewport(viewport)) return CURSOR_NOTICE_NONE;
-        boolean changed = viewport[0] != glViewportX || viewport[1] != glViewportY
-                || viewport[2] != glViewportWidth || viewport[3] != glViewportHeight;
-        glViewportX = viewport[0];
-        glViewportY = viewport[1];
-        glViewportWidth = viewport[2];
-        glViewportHeight = viewport[3];
-        if (!changed && viewportSynced) return CURSOR_NOTICE_NONE;
-        viewportSynced = true;
-        return syncCursorForViewportLocked();
+    /** 在同一帧同步有效画面、光标模式和退出相对模式时的位置。 */
+    private int updateViewportAndSyncLocked(int[] viewport, long hostCursor) {
+        boolean valid = isValidViewport(viewport);
+        boolean changed = false;
+        if (valid) {
+            changed = !viewportSynced || viewport[0] != glViewportX || viewport[1] != glViewportY
+                    || viewport[2] != glViewportWidth || viewport[3] != glViewportHeight;
+            glViewportX = viewport[0];
+            glViewportY = viewport[1];
+            glViewportWidth = viewport[2];
+            glViewportHeight = viewport[3];
+            viewportSynced = true;
+        }
+        int modeNotice = updateHostCursorModeLocked(hostCursor);
+        if (modeNotice != CURSOR_NOTICE_NONE) return modeNotice;
+        return changed ? syncCursorForViewportLocked() : CURSOR_NOTICE_NONE;
     }
 
     private boolean isValidViewport(int[] viewport) {
@@ -1263,12 +1324,15 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                 || viewWidth <= 0 || viewHeight <= 0) {
             return CURSOR_NOTICE_NONE;
         }
-        if (relativeMouseMode) {
-            sendAbsoluteMotionMapped(viewWidth / 2f, viewHeight / 2f);
-            return CURSOR_NOTICE_HIDE;
-        }
+        if (relativeMouseMode || remoteCursorMode) return CURSOR_NOTICE_HIDE;
         if (trackpadMode) {
-            sendAbsoluteMotionMapped(cursorX, cursorY);
+            fillViewportLayoutLocked(viewWidth, viewHeight);
+            mappedInput[0] = cursorX;
+            mappedInput[1] = cursorY;
+            VideoRotation.clampViewPointToVideo(mappedInput, viewportLayout);
+            cursorX = mappedInput[0];
+            cursorY = mappedInput[1];
+            sendAbsoluteMotionMappedLocked(cursorX, cursorY);
             return CURSOR_NOTICE_SHOW;
         }
         return CURSOR_NOTICE_NONE;
@@ -1286,50 +1350,29 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         viewportLayout.quarterTurns = videoQuarterTurns;
     }
 
-    /** 缓存主机 CLIENT_EVENT_CURSOR 坐标，等待静默期满后再回写，防止在途旧包把光标拉回。 */
-    private void recordHostCursorPositionLocked(long packedPos) {
-        int hx = (int) (packedPos >>> 32);
-        int hy = (int) packedPos;
-        if (inputDiagnosticEnabled) {
-            recordInputDiagnostic("hostCursor sdk=" + hx + "," + hy + " overflow=" + inRightOverflowZone);
-        }
-        if (!shouldShowLocalCursor() || !inRightOverflowZone) return;
-        pendingHostCursorX = hx;
-        pendingHostCursorY = hy;
-        hasPendingHostCursor = true;
-    }
-
-    /** 静默超过 {@link #OVERFLOW_SYNC_SETTLE_NS} 后应用最新主机光标位置，并同步更新分区状态。 */
-    private int applyPendingHostCursorLocked(int existingNotice) {
-        if (!hasPendingHostCursor || !shouldShowLocalCursor() || !inRightOverflowZone) {
-            hasPendingHostCursor = false;
-            return existingNotice;
-        }
-        if (System.nanoTime() - lastOverflowSendNs < OVERFLOW_SYNC_SETTLE_NS) {
-            return existingNotice;
-        }
-        hasPendingHostCursor = false;
+    /** SDK 只保证退出相对模式时的位置有效，普通桌面事件不回拉本地光标。 */
+    private int updateHostCursorModeLocked(long packedPos) {
+        boolean nextRelative = parsec.clientGetCursorRelative();
+        if (nextRelative == relativeMouseMode) return CURSOR_NOTICE_NONE;
+        relativeMouseMode = nextRelative;
+        resetRelativeAccumulatorLocked();
+        clearOverflowStateLocked();
+        lastMousePositionValid = false;
+        if (nextRelative) return CURSOR_NOTICE_HIDE;
         int viewWidth = getWidth();
         int viewHeight = getHeight();
-        if (viewWidth <= 0 || viewHeight <= 0) return existingNotice;
-        fillViewportLayoutLocked(viewWidth, viewHeight);
-        if (!VideoRotation.mapHostCursorToView(mappedInput, pendingHostCursorX, pendingHostCursorY, viewportLayout)) {
-            return existingNotice;
+        if (packedPos != -1L && viewWidth > 0 && viewHeight > 0
+                && surfaceWidth > 0 && surfaceHeight > 0) {
+            fillViewportLayoutLocked(viewWidth, viewHeight);
+            VideoRotation.mapHostCursorToView(mappedInput, (int) (packedPos >>> 32),
+                    (int) packedPos, viewportLayout);
+            cursorX = mappedInput[0];
+            cursorY = mappedInput[1];
+            if (inputDiagnosticEnabled) {
+                recordInputDiagnostic("cursorMode absolute local=" + cursorX + "," + cursorY);
+            }
         }
-        float nextX = mappedInput[0];
-        float nextY = mappedInput[1];
-        cursorX = nextX;
-        cursorY = nextY;
-        lastOverflowDeskX = nextX;
-        lastOverflowDeskY = nextY;
-        resetRelativeAccumulatorLocked();
-        VideoRotation.mapViewPointToSdk(mappedInput, viewportLayout);
-        inRightOverflowZone = viewportLayout.overflowRight;
-        if (inputDiagnosticEnabled) {
-            recordInputDiagnostic("hostCursorApply local=" + nextX + "," + nextY
-                    + " overflow=" + inRightOverflowZone);
-        }
-        return CURSOR_NOTICE_SHOW;
+        return shouldShowLocalCursor() ? CURSOR_NOTICE_SHOW : CURSOR_NOTICE_HIDE;
     }
 
     /** View 缩放/平移由 Android 逆变换；视频旋转仅转正纹理，此处按实际可见视口正向映射到 SDK。 */
@@ -1388,10 +1431,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
             relDx = (deskX - lastOverflowDeskX) * scaleX;
             relDy = (deskY - lastOverflowDeskY) * scaleY;
         }
-        hasPendingHostCursor = false;
         lastOverflowDeskX = deskX;
         lastOverflowDeskY = deskY;
-        lastOverflowSendNs = System.nanoTime();
         emitRelativeMotionLocked(relDx, relDy, 1f);
     }
 
@@ -1416,10 +1457,10 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (inputDiagnosticEnabled && inputDiagnosticSample) {
             recordInputDiagnostic("overlay local=" + x + "," + y + " visible=" + visible);
         }
-        post(new Runnable() {
-            @Override public void run() {
-                if (trackpadListener != null) trackpadListener.onTrackpadCursorChanged(x, y, visible);
-            }
-        });
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatchCursorNotice();
+        } else if (cursorNoticePosted.compareAndSet(false, true)) {
+            post(cursorNotice);
+        }
     }
 }

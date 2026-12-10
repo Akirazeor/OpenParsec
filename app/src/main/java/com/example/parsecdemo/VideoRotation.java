@@ -93,24 +93,40 @@ final class VideoRotation {
         }
     }
 
-    /** 将主机 {@code CLIENT_EVENT_CURSOR} 上报的 SDK 坐标动态反算回 View 局部坐标。 */
-    static boolean mapHostCursorToView(float[] viewPoint, int sdkX, int sdkY, ViewportLayout layout) {
+    /** 将退出相对模式时的 SDK 屏幕坐标还原到本地有效画面。 */
+    static void mapHostCursorToView(float[] viewPoint, int sdkX, int sdkY, ViewportLayout layout) {
         int turns = layout.quarterTurns & QUARTER_MASK;
-        if ((turns & 1) == 0 || layout.glViewportWidth <= 0 || layout.glViewportHeight <= 0
-                || layout.glViewportWidth >= layout.glViewportHeight) {
-            return false;
+        if (turns == 0 || layout.glViewportWidth <= 0 || layout.glViewportHeight <= 0) {
+            viewPoint[0] = (float) sdkX / layout.bufferWidth * layout.viewWidth;
+            viewPoint[1] = (float) sdkY / layout.bufferHeight * layout.viewHeight;
+        } else {
+            computeVisibleVideoRect(layout.visibleRect, layout);
+            boolean portraitRotated = (turns & 1) != 0
+                    && layout.glViewportWidth < layout.glViewportHeight;
+            int desktopWidth = portraitRotated ? layout.glViewportHeight : layout.glViewportWidth;
+            int desktopHeight = portraitRotated ? layout.glViewportWidth : layout.glViewportHeight;
+            int bufTop = layout.bufferHeight - layout.glViewportY - layout.glViewportHeight;
+            viewPoint[0] = layout.visibleRect[0] + (sdkX - layout.glViewportX) / (float) desktopWidth
+                    * (layout.visibleRect[2] - layout.visibleRect[0]);
+            viewPoint[1] = layout.visibleRect[1] + (sdkY - bufTop) / (float) desktopHeight
+                    * (layout.visibleRect[3] - layout.visibleRect[1]);
         }
-        if (sdkX <= layout.glViewportX && sdkY <= layout.glViewportY) return false;
-        float[] screenRect = layout.visibleRect;
-        computeVisibleVideoRect(screenRect, layout);
-        float screenWidth = screenRect[2] - screenRect[0];
-        float screenHeight = screenRect[3] - screenRect[1];
-        if (screenWidth <= 0f || screenHeight <= 0f) return false;
-        float deskU = clamp((sdkX - layout.glViewportX) / (float) layout.glViewportHeight, 0f, 1f);
-        float deskV = clamp((sdkY - layout.glViewportY) / (float) layout.glViewportWidth, 0f, 1f);
-        viewPoint[0] = screenRect[0] + deskU * screenWidth;
-        viewPoint[1] = screenRect[1] + deskV * screenHeight;
-        return true;
+        clampViewPointToVideo(viewPoint, layout);
+    }
+
+    /** 本地光标和发送坐标共享有效画面边界，禁止把黑边距离累计进触控板位置。 */
+    static void clampViewPointToVideo(float[] point, ViewportLayout layout) {
+        float left = 0f, top = 0f;
+        float right = layout.viewWidth, bottom = layout.viewHeight;
+        if (layout.glViewportWidth > 0 && layout.glViewportHeight > 0) {
+            computeVisibleVideoRect(layout.visibleRect, layout);
+            left = Math.max(left, layout.visibleRect[0]);
+            top = Math.max(top, layout.visibleRect[1]);
+            right = Math.min(right, layout.visibleRect[2]);
+            bottom = Math.min(bottom, layout.visibleRect[3]);
+        }
+        point[0] = clamp(point[0], left, Math.max(left, right - 1f));
+        point[1] = clamp(point[1], top, Math.max(top, bottom - 1f));
     }
 
     /** 将 OpenGL 视口经 TextureView 正向旋转矩阵映射到 View 可见区域 {@code [left, top, right, bottom]}。 */

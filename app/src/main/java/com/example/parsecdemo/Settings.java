@@ -40,6 +40,9 @@ public final class Settings {
     public float cursorScale() { return sp.getFloat("cursorScale", 1.0f); }
     public void cursorScale(float v) { sp.edit().putFloat("cursorScale", v).apply(); }
 
+    public boolean remoteCursorMode() { return sp.getBoolean("remoteCursorMode", true); }
+    public void remoteCursorMode(boolean v) { sp.edit().putBoolean("remoteCursorMode", v).apply(); }
+
     public float mouseSensitivity() { return sp.getFloat("mouseSensitivity", 1.6f); }
     public void mouseSensitivity(float v) { sp.edit().putFloat("mouseSensitivity", v).apply(); }
 

@@ -91,12 +91,17 @@ public final class SettingsPanel {
                 new String[]{Settings.CURSOR_TOUCHPAD, Settings.CURSOR_DIRECT},
                 s.cursorMode(), s::cursorMode));
         addDivider(a, interact);
+        interact.addView(rowToggle(a, "仅显示被控机光标", s.remoteCursorMode(), s::remoteCursorMode));
+        interact.addView(rowNote(a,
+                "需先在被控 Windows 运行 main.cpl，在“指针选项”开启“显示指针轨迹”并设为最短。"
+                + "触控板只发送相对移动，光标随视频显示，会有串流延迟；主机未设置时可能看不到光标。"));
+        addDivider(a, interact);
         interact.addView(rowPicker(a, "Right Click Position",
                 new String[]{"First Finger", "Middle", "Second Finger"},
                 new String[]{Settings.RIGHTCLICK_FIRST, Settings.RIGHTCLICK_MIDDLE, Settings.RIGHTCLICK_SECOND},
                 s.rightClickPosition(), s::rightClickPosition));
         addDivider(a, interact);
-        interact.addView(rowSlider(a, "Cursor Scale", s.cursorScale(), 0.1f, 4f, 0.1f, s::cursorScale));
+        interact.addView(rowSlider(a, "Local Cursor Scale", s.cursorScale(), 0.1f, 4f, 0.1f, s::cursorScale));
         addDivider(a, interact);
         interact.addView(rowSlider(a, "Mouse Sensitivity", s.mouseSensitivity(), 0.1f, 4f, 0.1f, s::mouseSensitivity));
         addDivider(a, interact);
@@ -360,6 +365,7 @@ public final class SettingsPanel {
     private static View rowToggle(Context a, String label, boolean current, final BoolSetter onSet) {
         LinearLayout row = row(a, label);
         final MaterialSwitch sw = new MaterialSwitch(a);
+        sw.setContentDescription(label);
         sw.setChecked(current);
         sw.setOnCheckedChangeListener((b, v) -> onSet.set(v));
         row.addView(sw);
