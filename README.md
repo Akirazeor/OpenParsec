@@ -42,8 +42,9 @@ newer tag is available. It can be skipped per-version from the prompt.
   before releasing a drag. Audio playback runs independently of video and input.
 - **Host cursor display** (**仅显示被控机光标**) is on by default.
   Enable Windows **Display pointer trails** on the host (`main.cpl` →
-  **Pointer Options**, shortest trail). The app hides its local pointer;
-  touchpad gestures send relative movement without estimating the host position.
+  **Pointer Options**, shortest trail). The app hides its local pointer.
+  In touchpad mode, each new connection positions the pointer once when video
+  starts so the host can receive clicks. Touchpad movement is relative after that.
   The visible cursor comes from the video, including its streaming delay.
   This option requires host setup; the public SDK does not report continuous
   host cursor positions. Disable it to restore the local cursor.

@@ -39,9 +39,16 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private int glViewportWidth = 0;
     private int glViewportHeight = 0;
     private boolean viewportSynced = false;
+    // SDK 的首次有效定位属于连接，不随旋转或手势重置。
+    private enum MouseSync { WAITING_FOR_VIDEO, NEEDS_POSITION, READY }
+    private MouseSync mouseSync = MouseSync.WAITING_FOR_VIDEO;
     private boolean inRightOverflowZone = false;
-    private float lastOverflowDeskX = 0f;
-    private float lastOverflowDeskY = 0f;
+    private int lastOverflowHostX, lastOverflowHostY;
+    private float lastOverflowViewX, lastOverflowViewY;
+    // 取奇数帧间隔，避免 30 fps 视频在 60 Hz 屏幕上总在空帧时采样。
+    private static final int FRAME_SIZE_RETRY_FRAMES = 7;
+    private static final int FRAME_SIZE_REFRESH_FRAMES = 181;
+    private long nextFrameSizeProbe;
     private volatile int videoQuarterTurns;
     private static final int CURSOR_NOTICE_NONE = 0;
     private static final int CURSOR_NOTICE_HIDE = 1;
@@ -275,10 +282,10 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         resetTouchState();
         synchronized (audioLock) {
             synchronized (parsecLock) {
+                if (this.parsec != parsec) mouseSync = MouseSync.WAITING_FOR_VIDEO;
                 this.parsec = parsec;
                 this.parsecAlive = parsec != null;
-                this.viewportSynced = false;
-                clearOverflowStateLocked();
+                invalidateViewportLocked();
                 if (parsecAlive && surfaceWidth > 0 && surfaceHeight > 0
                         && (renderer == null || !renderer.resizePending)) {
                     parsec.clientSetDimensions(surfaceWidth, surfaceHeight);
@@ -307,7 +314,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         }
     }
 
-    /** 远端光标须由主机画进视频；触控板只发相对位移，不维护预测位置。 */
+    /** 远端光标由主机画进视频；首次定位后触控板只发相对位移。 */
     public void setRemoteCursorMode(boolean enabled) {
         synchronized (parsecLock) {
             if (remoteCursorMode == enabled) return;
@@ -335,6 +342,13 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
 
     private void clearOverflowStateLocked() {
         inRightOverflowZone = false;
+    }
+
+    private void invalidateViewportLocked() {
+        viewportSynced = false;
+        viewportLayout.frameWidth = viewportLayout.frameHeight = 0;
+        nextFrameSizeProbe = 0;
+        clearOverflowStateLocked();
     }
 
     public boolean isTrackpadMode() { return trackpadMode; }
@@ -377,7 +391,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     /** Press or release a specific mouse button (used by the on-screen button row). */
     public void sendButtonExternal(int parsecButton, boolean pressed) {
         synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) parsec.clientSendMouseButton(parsecButton, pressed);
+            if (parsecAlive && parsec != null) sendButtonLocked(parsecButton, pressed);
         }
     }
 
@@ -411,10 +425,9 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         synchronized (parsecLock) {
             clearOverflowStateLocked();
             if (parsecAlive && parsec != null) {
-                // Release all standard mouse buttons defensively.
-                parsec.clientSendMouseButton(1 /* MOUSE_L */, false);
-                parsec.clientSendMouseButton(2 /* MOUSE_MIDDLE */, false);
-                parsec.clientSendMouseButton(3 /* MOUSE_R */, false);
+                sendButtonLocked(1, false);
+                sendButtonLocked(2, false);
+                sendButtonLocked(3, false);
             }
         }
         if (getWidth() > 0 && getHeight() > 0) {
@@ -490,8 +503,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (videoQuarterTurns == next) return;
         videoQuarterTurns = next;
         synchronized (parsecLock) {
-            viewportSynced = false;
-            clearOverflowStateLocked();
+            invalidateViewportLocked();
         }
         updateVideoLayout(getWidth(), getHeight());
     }
@@ -508,8 +520,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
             boolean resized = surfaceWidth != bufferWidth || surfaceHeight != bufferHeight;
             if (resized) {
                 glViewportX = glViewportY = glViewportWidth = glViewportHeight = 0;
-                viewportSynced = false;
-                clearOverflowStateLocked();
+                invalidateViewportLocked();
                 if (renderer != null) renderer.resizePending = true;
             }
             surfaceWidth = bufferWidth;
@@ -670,8 +681,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                             surfaceWidth = dimensions[0];
                             surfaceHeight = dimensions[1];
                             glViewportX = glViewportY = glViewportWidth = glViewportHeight = 0;
-                            viewportSynced = false;
-                            clearOverflowStateLocked();
+                            invalidateViewportLocked();
                             glClient = null;
                             resizePending = false;
                             GLES20.glClearColor(0f, 0f, 0f, 1f);
@@ -681,15 +691,15 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                         if (parsecAlive && parsec != null) {
                             if (glClient != parsec) {
                                 glClient = parsec;
-                                viewportSynced = false;
-                                clearOverflowStateLocked();
+                                invalidateViewportLocked();
                                 glClient.clientSetDimensions(surfaceWidth, surfaceHeight);
                             }
                             parsec.clientPollEvents();
-                            parsec.clientGLRenderFrame();
+                            boolean reanchor = sampleFrameSizeLocked();
+                            boolean newFrame = parsec.clientGLRenderFrame();
                             GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, diagnosticViewport, 0);
                             long hostCursor = parsec.clientPollCursorPosition();
-                            cursorNotice = updateViewportAndSyncLocked(diagnosticViewport, hostCursor);
+                            cursorNotice = updateViewportAndSyncLocked(diagnosticViewport, hostCursor, reanchor, newFrame);
                             noticeX = cursorX;
                             noticeY = cursorY;
                             if (inputDiagnosticEnabled && inputDiagnosticViewportPending) {
@@ -697,7 +707,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
                                 synchronized (inputDiagnosticLines) {
                                     inputDiagnosticContext += "\nGLViewport="
                                             + java.util.Arrays.toString(diagnosticViewport)
-                                            + " EGL=" + surfaceWidth + "x" + surfaceHeight;
+                                            + " EGL=" + surfaceWidth + "x" + surfaceHeight
+                                            + " frame=" + viewportLayout.frameWidth + "x" + viewportLayout.frameHeight;
                                 }
                             }
                             framesRendered++;
@@ -827,12 +838,13 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     /** 相对位移保持正向桌面轴并累计亚像素余量；触摸应用灵敏度，硬件相对鼠标保留原始增量。 */
     private void sendRelativeMotion(float dx, float dy, float scale) {
         synchronized (parsecLock) {
+            clearOverflowStateLocked();
             emitRelativeMotionLocked(dx, dy, scale);
         }
     }
 
-    private void emitRelativeMotionLocked(float dx, float dy, float scale) {
-        if (!parsecAlive || parsec == null) return;
+    private boolean emitRelativeMotionLocked(float dx, float dy, float scale) {
+        if (!parsecAlive || parsec == null) return false;
         relAccumX += dx * scale;
         relAccumY += dy * scale;
         int rx = Math.round(relAccumX);
@@ -842,7 +854,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (inputDiagnosticEnabled && inputDiagnosticSample) {
             recordInputDiagnostic("relative input=" + dx + "," + dy + " sdk=" + rx + "," + ry);
         }
-        if (rx != 0 || ry != 0) parsec.clientSendMouseMotion(true, rx, ry);
+        return (rx == 0 && ry == 0) || parsec.clientSendMouseMotion(true, rx, ry) == 0;
     }
 
     /** Last-seen mouse button bitmask (BUTTON_PRIMARY, BUTTON_SECONDARY, ...).
@@ -902,7 +914,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     }
 
     private float lastMouseRawX = 0f, lastMouseRawY = 0f;
-    private boolean lastMousePositionValid = false;
+    private volatile boolean lastMousePositionValid = false;
 
     /** Emit a relative motion delta from a hardware-mouse event for pointer-lock. */
     private void sendHardwareMouseRelative(MotionEvent ev) {
@@ -952,12 +964,7 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
     private void dispatchMouseButton(int changed, int now, int androidMask,
                                      int parsecButton) {
         if ((changed & androidMask) == 0) return;
-        boolean pressed = (now & androidMask) != 0;
-        synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) {
-                parsec.clientSendMouseButton(parsecButton, pressed);
-            }
-        }
+        sendButtonExternal(parsecButton, (now & androidMask) != 0);
     }
 
     private static boolean isMouseSource(MotionEvent ev) {
@@ -1266,8 +1273,8 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (totalDx + totalDy > TWO_FINGER_TAP_SLOP_PX) return;
         synchronized (parsecLock) {
             if (parsecAlive && parsec != null) {
-                parsec.clientSendMouseButton(3 /* MOUSE_R */, true);
-                parsec.clientSendMouseButton(3 /* MOUSE_R */, false);
+                sendButtonLocked(3, true);
+                sendButtonLocked(3, false);
             }
         }
     }
@@ -1292,22 +1299,61 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
+    /** PollFrame 会消费视频帧，只在需要分区映射时由渲染线程低频取样，首帧留给 GL。 */
+    private boolean sampleFrameSizeLocked() {
+        if (!viewportSynced || (videoQuarterTurns & 1) == 0 || glViewportWidth >= glViewportHeight
+                || relativeMouseMode || (remoteCursorMode && trackpadMode && !lastMousePositionValid)
+                || framesRendered < nextFrameSizeProbe) return false;
+        long size = parsec.clientPollFrameSize();
+        if (size < 0) {
+            nextFrameSizeProbe = framesRendered + FRAME_SIZE_REFRESH_FRAMES;
+            if (inputDiagnosticEnabled) recordInputDiagnostic("frameSizeStatus=" + size);
+            Log.i("ParsecVideo", "帧尺寸采样失败，SDK 状态码 " + size);
+            return false;
+        }
+        // 无新帧时让 GL 继续消费；已知尺寸后仍需识别宽高比不变的分辨率切换。
+        nextFrameSizeProbe = framesRendered + (nextFrameSizeProbe == 0 ? 1 : FRAME_SIZE_RETRY_FRAMES);
+        if (size == 0) return false;
+        int width = (int) (size >>> 32), height = (int) size;
+        float scale = Math.min((float) surfaceWidth / width, (float) surfaceHeight / height);
+        if (Math.abs(width * scale - glViewportWidth) > 1f
+                || Math.abs(height * scale - glViewportHeight) > 1f) return false;
+        nextFrameSizeProbe = framesRendered + FRAME_SIZE_REFRESH_FRAMES;
+        if (viewportLayout.frameWidth == width && viewportLayout.frameHeight == height) return false;
+        viewportLayout.frameWidth = width;
+        viewportLayout.frameHeight = height;
+        if (inputDiagnosticEnabled) recordInputDiagnostic("frame=" + width + "x" + height);
+        boolean reanchor = inRightOverflowZone;
+        clearOverflowStateLocked();
+        return reanchor;
+    }
+
     /** 在同一帧同步有效画面、光标模式和退出相对模式时的位置。 */
-    private int updateViewportAndSyncLocked(int[] viewport, long hostCursor) {
+    private int updateViewportAndSyncLocked(int[] viewport, long hostCursor, boolean reanchor, boolean newFrame) {
         boolean valid = isValidViewport(viewport);
         boolean changed = false;
         if (valid) {
             changed = !viewportSynced || viewport[0] != glViewportX || viewport[1] != glViewportY
                     || viewport[2] != glViewportWidth || viewport[3] != glViewportHeight;
+            if (changed) invalidateViewportLocked();
             glViewportX = viewport[0];
             glViewportY = viewport[1];
             glViewportWidth = viewport[2];
             glViewportHeight = viewport[3];
             viewportSynced = true;
+            // 首帧前 EGL 就可能有全屏视口，但 SDK 此时还不能用坐标判断按键是否在画面内。
+            if (newFrame && mouseSync == MouseSync.WAITING_FOR_VIDEO) mouseSync = MouseSync.NEEDS_POSITION;
         }
         int modeNotice = updateHostCursorModeLocked(hostCursor);
+        if (changed) sampleFrameSizeLocked();
+        if (mouseSync == MouseSync.NEEDS_POSITION && valid && remoteCursorMode && trackpadMode && !relativeMouseMode) {
+            sendAbsoluteMotionMappedLocked(cursorX, cursorY);
+        }
         if (modeNotice != CURSOR_NOTICE_NONE) return modeNotice;
-        return changed ? syncCursorForViewportLocked() : CURSOR_NOTICE_NONE;
+        if (changed) return syncCursorForViewportLocked();
+        // 尺寸迟到时重发上一次实际输入位置，而非可能仍停在旧位置的触控板箭头。
+        if (reanchor) sendAbsoluteMotionMappedLocked(lastOverflowViewX, lastOverflowViewY);
+        return CURSOR_NOTICE_NONE;
     }
 
     private boolean isValidViewport(int[] viewport) {
@@ -1402,43 +1448,60 @@ public class ClientGLSurface extends TextureView implements TextureView.SurfaceT
         if (inputDiagnosticEnabled && inputDiagnosticSample) {
             recordInputDiagnostic("absolute local=" + clientX + "," + clientY + " sdk=" + ix + "," + iy);
         }
-        parsec.clientSendMouseMotion(false, ix, iy);
+        sendSdkPositionLocked(ix, iy);
     }
 
-    /** 处理越过 SDK wireX 夹紧边界的右半区移动：首次进入锚定接缝点并补发相对增量，区内持续发送相对位移。 */
+    private boolean sendSdkPositionLocked(int x, int y) {
+        int status = parsec.clientSendMouseMotion(false, x, y);
+        if (mouseSync == MouseSync.NEEDS_POSITION && viewportSynced) {
+            if (status == 0) mouseSync = MouseSync.READY;
+            if (inputDiagnosticEnabled) {
+                recordInputDiagnostic("mouseInit sdk=" + x + "," + y + " sdkStatus=" + status);
+            }
+        }
+        return status == 0;
+    }
+
+    /** 首次进入时锚定接缝，后续只对主机目标像素作差；抬手不会丢掉本地光标的小数位移。 */
     private void sendOverflowRightMotionLocked(float clientX, float clientY) {
-        float deskX = viewportLayout.clampedDesktopPoint[0];
-        float deskY = viewportLayout.clampedDesktopPoint[1];
-        float screenW = viewportLayout.visibleRect[2] - viewportLayout.visibleRect[0];
-        float screenH = viewportLayout.visibleRect[3] - viewportLayout.visibleRect[1];
-        float scaleX = screenW > 0f ? viewportLayout.glViewportHeight / screenW : 1f;
-        float scaleY = screenH > 0f ? viewportLayout.glViewportWidth / screenH : 1f;
-        float relDx;
-        float relDy;
         if (!inRightOverflowZone) {
             int anchorX = (int) mappedInput[0];
             int anchorY = (int) mappedInput[1];
-            parsec.clientSendMouseMotion(false, anchorX, anchorY);
+            if (!sendSdkPositionLocked(anchorX, anchorY)) return;
+            VideoRotation.mapAnchorToDesktop(mappedInput, viewportLayout);
+            lastOverflowHostX = (int) mappedInput[0];
+            lastOverflowHostY = (int) mappedInput[1];
             resetRelativeAccumulatorLocked();
-            relDx = viewportLayout.overflowDelta[0];
-            relDy = viewportLayout.overflowDelta[1];
             inRightOverflowZone = true;
             if (inputDiagnosticEnabled && inputDiagnosticSample) {
                 recordInputDiagnostic("overflowEnter local=" + clientX + "," + clientY
-                        + " anchor=" + anchorX + "," + anchorY + " delta=" + relDx + "," + relDy);
+                        + " anchor=" + anchorX + "," + anchorY
+                        + " host=" + lastOverflowHostX + "," + lastOverflowHostY);
             }
-        } else {
-            relDx = (deskX - lastOverflowDeskX) * scaleX;
-            relDy = (deskY - lastOverflowDeskY) * scaleY;
         }
-        lastOverflowDeskX = deskX;
-        lastOverflowDeskY = deskY;
-        emitRelativeMotionLocked(relDx, relDy, 1f);
+        int dx = viewportLayout.targetX - lastOverflowHostX;
+        int dy = viewportLayout.targetY - lastOverflowHostY;
+        if (!emitRelativeMotionLocked(dx, dy, 1f)) {
+            clearOverflowStateLocked();
+            return;
+        }
+        lastOverflowViewX = clientX;
+        lastOverflowViewY = clientY;
+        lastOverflowHostX = viewportLayout.targetX;
+        lastOverflowHostY = viewportLayout.targetY;
     }
 
     private void sendButton(boolean pressed) {
         synchronized (parsecLock) {
-            if (parsecAlive && parsec != null) parsec.clientSendMouseButton(parsec.MOUSE_L, pressed);
+            if (parsecAlive && parsec != null) sendButtonLocked(parsec.MOUSE_L, pressed);
+        }
+    }
+
+    private void sendButtonLocked(int button, boolean pressed) {
+        int status = parsec.clientSendMouseButton(button, pressed);
+        if (inputDiagnosticEnabled) {
+            recordInputDiagnostic("button=" + button + " pressed=" + pressed + " sdkStatus=" + status
+                    + " mouseSync=" + mouseSync);
         }
     }
 

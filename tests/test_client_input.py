@@ -273,6 +273,12 @@ FIXTURES = {
             public final List<String> wireEvents=new ArrayList<>();
             public int width, height;
             public int frameWidth, frameHeight;
+            public int hostX, hostY;
+            public boolean sizeUnavailable;
+            public long clientPollFrameSize() {
+                if (awaitingFirstFrame || sizeUnavailable) return 0L;
+                return ((long)frameWidth << 32) | frameHeight;
+            }
             public float vpX, vpY, vpW, vpH;
             public boolean inBounds=false;
             public boolean awaitingFirstFrame=false;
@@ -308,7 +314,7 @@ FIXTURES = {
                 }
             }
             public void clientPollEvents() {}
-            public void clientGLRenderFrame() {
+            public boolean clientGLRenderFrame() {
                 android.opengl.EGLSurface surface=android.opengl.EGL14.current.get();
                 if (surface.width!=width || surface.height!=height)
                     throw new IllegalStateException("SDK viewport and EGL surface differ");
@@ -321,12 +327,15 @@ FIXTURES = {
                 } else {
                     android.opengl.GLES20.viewportOverride=null;
                 }
+                return !awaitingFirstFrame && frameWidth>0 && frameHeight>0;
             }
             public void clientGLDestroy() {}
             public int clientSendMouseMotion(boolean relative,int x,int y) {
                 events.add((relative ? "relative:" : "absolute:")+x+","+y);
                 if (relative) {
                     wireEvents.add("relative:"+x+","+y);
+                    // 记录未裁剪的落点，既能检测少走，也能检测越过桌面边缘。
+                    hostX+=x; hostY+=y;
                 } else if (frameWidth>0 && frameHeight>0) {
                     inBounds = x>=vpX && y>=vpY && x<vpX+vpW && y<vpY+vpH;
                     int wx=(int)Math.rint((x-Math.abs(vpX))*(frameWidth/vpW));
@@ -335,6 +344,7 @@ FIXTURES = {
                     int wy=(int)Math.rint((y-Math.abs(vpY))*(frameHeight/vpH));
                     if (wy==frameHeight-1) wy=frameHeight;
                     wy=Math.max(0,Math.min(frameHeight,wy));
+                    if (inBounds) { hostX=wx; hostY=wy; }
                     wireEvents.add("wire:"+wx+","+wy+",in="+inBounds);
                 }
                 return 0;
@@ -373,6 +383,9 @@ FIXTURES = {
             }
             static MotionEvent fingers(int action,float x,float y) {
                 return new MotionEvent(action,new float[]{x,x+40},new float[]{y,y});
+            }
+            static void touchAt(Session t,MotionEvent event,long time) {
+                event.source=4098; event.time=time; t.s.onTouchEvent(event);
             }
             static class Session {
                 final Parsec p=new Parsec();
@@ -571,7 +584,66 @@ FIXTURES = {
                     equal(List.of("relative:40,20","relative:15,5","button:1,false"),t.p.events);
                     if (visible.contains(true)) throw new AssertionError("local cursor visible: "+visible);
                 });
-                check("host cursor survives video rotation resize mode events and reconnect without warps",()->{
+                check("remote touchpad delivers clicks at the moved position on a rotated stream",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.s.setRemoteCursorMode(true); t.s.setVideoQuarterTurns(1);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        // 首帧前 EGL 已有全屏视口，但 SDK 还没有视频坐标系。
+                        frame(t);
+                        for (String e:t.p.events) {
+                            if (e.startsWith("absolute:")) throw new AssertionError("before video: "+e);
+                        }
+                        t.p.setHostFrame(1080,1920);
+                        EGL14.nextFrame.release(); frame(t);
+                        t.p.wireEvents.clear(); t.s.startInputDiagnostics("PLZ110");
+                        touchAt(t,event(MotionEvent.ACTION_DOWN,1650.2334f,628.2051f),450873904);
+                        touchAt(t,event(MotionEvent.ACTION_MOVE,1598.9219f,664.0752f),450874127);
+                        touchAt(t,event(MotionEvent.ACTION_UP,1594.0752f,657.84766f),450874451);
+                        touchAt(t,event(MotionEvent.ACTION_DOWN,1220.667f,715.02246f),450876137);
+                        touchAt(t,fingers(MotionEvent.ACTION_POINTER_DOWN,1220.667f,715.02246f),450876150);
+                        touchAt(t,fingers(MotionEvent.ACTION_MOVE,1220.667f,715.02246f),450876265);
+                        touchAt(t,fingers(MotionEvent.ACTION_POINTER_UP,1220.6113f,715.0781f),450876299);
+                        touchAt(t,event(MotionEvent.ACTION_UP,1220.6113f,715.0781f),450876315);
+                        touchAt(t,event(MotionEvent.ACTION_DOWN,1246.3047f,716.5215f),450876498);
+                        touchAt(t,fingers(MotionEvent.ACTION_POINTER_DOWN,1246.3047f,716.5215f),450876506);
+                        touchAt(t,fingers(MotionEvent.ACTION_POINTER_UP,1246.3047f,716.5215f),450876589);
+                        touchAt(t,event(MotionEvent.ACTION_UP,1246.3047f,716.5215f),450876597);
+                        touchAt(t,event(MotionEvent.ACTION_DOWN,1050,500),450877100);
+                        touchAt(t,event(MotionEvent.ACTION_UP,1050,500),450877210);
+                        equal(List.of("relative:-51,36","relative:-5,-6",
+                                "button:3,true","button:3,false","button:3,true","button:3,false",
+                                "button:1,true","button:1,false"),t.p.wireEvents);
+                        equal(904,t.p.hostX); equal(570,t.p.hostY);
+                        t.p.wireEvents.clear();
+                        touchAt(t,event(MotionEvent.ACTION_DOWN,1050,500),450877300);
+                        touchAt(t,event(MotionEvent.ACTION_MOVE,1080,510),450877500);
+                        touchAt(t,event(MotionEvent.ACTION_UP,1085,510),450877600);
+                        t.s.sendButtonExternal(2,true); t.s.sendButtonExternal(2,false);
+                        equal(List.of("button:1,true","relative:30,10","relative:5,0","button:1,false",
+                                "button:2,true","button:2,false"),t.p.wireEvents);
+                        String trace=t.s.stopInputDiagnostics();
+                        for (int button:new int[]{1,2,3}) for (boolean down:new boolean[]{true,false}) {
+                            String edge="button="+button+" pressed="+down+" sdkStatus=0";
+                            if (!trace.contains(edge)) throw new AssertionError("missing "+edge);
+                        }
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("remote touchpad waits for pointer unlock and uses the reported exit position",()->{
+                    Session t=new Session(1600,900,1600,900);
+                    t.s.setRemoteCursorMode(true); t.s.setTrackpadMode(true);
+                    t.p.setHostFrame(1600,900); t.p.cursorRelative=true;
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t); equal(List.of(),t.p.wireEvents);
+                        t.p.cursorRelative=false; t.p.emitHostCursor(600,300);
+                        EGL14.nextFrame.release(); frame(t);
+                        t.s.sendButtonExternal(1,true); t.s.sendButtonExternal(1,false);
+                        equal(List.of("wire:600,300,in=true","button:1,true","button:1,false"),t.p.wireEvents);
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("host cursor initializes once per connection without warps on resize or mode changes",()->{
                     for (int q=0;q<4;q++) {
                         for (boolean portrait:List.of(false,true)) {
                             Session t=new Session(portrait?1080:2344,portrait?2344:1080,
@@ -584,6 +656,8 @@ FIXTURES = {
                             Thread renderer=startRenderer(t);
                             try {
                                 frame(t);
+                                equal(true,t.p.inBounds); equal(1,t.p.wireEvents.size());
+                                t.p.wireEvents.clear();
                                 t.s.resetZoom(); t.s.setTrackpadMode(true);
                                 t.s.resetTouchState();
                                 t.s.layoutForTest(portrait?2344:1080,portrait?1080:2344);
@@ -604,14 +678,21 @@ FIXTURES = {
                                 t.s.onTouchEvent(event(MotionEvent.ACTION_UP,10099,10099));
                                 equal(List.of("relative:10000,10000","relative:-1,-1"),t.p.wireEvents);
                                 t.s.setParsec(null);
-                                Parsec next=new Parsec(); t.s.setParsec(next); t.s.setTrackpadMode(true);
-                                next.events.clear();
+                                Parsec next=new Parsec();
+                                t.s.setParsec(next); t.s.setTrackpadMode(true);
                                 EGL14.nextFrame.release(); frame(next);
-                                equal(List.of(),next.events);
+                                // 新连接首帧前的硬件鼠标事件不能代替画面内的定位。
+                                hover(t,100,100);
+                                next.setHostFrame(t.p.frameWidth,t.p.frameHeight);
+                                EGL14.nextFrame.release(); frame(next);
+                                equal(true,next.inBounds); equal(1,next.wireEvents.size());
+                                next.wireEvents.clear();
                                 t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
                                 t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,80,105));
                                 t.s.onTouchEvent(event(MotionEvent.ACTION_UP,80,105));
-                                equal(List.of("relative:-20,5"),next.events);
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,100,100));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_UP,100,100));
+                                equal(List.of("relative:-20,5","button:1,true","button:1,false"),next.wireEvents);
                                 if (visible.contains(true))
                                     throw new AssertionError("local cursor revived: "+visible);
                             } finally { stopRenderer(t,renderer); }
@@ -998,24 +1079,74 @@ FIXTURES = {
                         }
                     }
                 });
-                check("dynamic 16:10 1600x2560 rotated stream maps center and right overflow without hardcoded resolution",()->{
+                check("scaled rotated desktop reaches the same host pixels across the seam and back",()->{
+                    for (int q:new int[]{1,3}) {
+                        Session t=new Session(2344,1080,2344,1080);
+                        t.p.setHostFrame(1600,2560);
+                        t.s.setVideoQuarterTurns(q);
+                        t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                        Thread renderer=startRenderer(t);
+                        try {
+                            frame(t);
+                            // 1728×1080 的可见画面映射到 2560×1600，起点为画面中心。
+                            equal(1280,t.p.hostX); equal(800,t.p.hostY);
+                            t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,0,0));
+                            for (int[] p:new int[][]{{216,0,1600,800},{432,0,1920,800},
+                                    {648,-270,2240,400},{863,539,2559,1599},{432,270,1920,1200},
+                                    {0,0,1280,800},{863,0,2559,800}}) {
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,p[0],p[1]));
+                                equal(p[2],t.p.hostX); equal(p[3],t.p.hostY);
+                            }
+                            t.s.onTouchEvent(event(MotionEvent.ACTION_UP,863,0));
+                            t.s.setTrackpadMode(false);
+                            hover(t,308,0); equal(0,t.p.hostX); equal(1,t.p.hostY);
+                            hover(t,1172,540); equal(1280,t.p.hostX); equal(800,t.p.hostY);
+                            hover(t,2035,1079); equal(2559,t.p.hostX); equal(1599,t.p.hostY);
+                            t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,1604,270));
+                            t.s.onTouchEvent(event(MotionEvent.ACTION_UP,1604,270));
+                            equal(1920,t.p.hostX); equal(400,t.p.hostY);
+                        } finally { stopRenderer(t,renderer); }
+                    }
+                });
+                check("right side retains fractional movement across finger lifts",()->{
                     Session t=new Session(2344,1080,2344,1080);
-                    t.p.setHostFrame(1600,2560);
-                    t.s.setVideoQuarterTurns(1);
+                    t.p.setHostFrame(1080,1920); t.s.setVideoQuarterTurns(1);
+                    t.s.setTrackpadMode(true); t.s.setSensitivity(1.6f);
                     Thread renderer=startRenderer(t);
                     try {
-                        frame(t);
-                        t.p.wireEvents.clear();
-                        // EGL 1080x2344 with 1600x2560 frame -> GLViewport [0, 308, 1080, 1728], visible X=[308..2036].
-                        // Host logical desktop is 2560x1600; center is (1280, 800) which is <= frameW (1600)!
-                        hover(t,308,0);
-                        hover(t,1172,540);
-                        hover(t,2035,1079);
-                        equal(List.of(
-                            "wire:0,1,in=true",
-                            "wire:1280,800,in=true",
-                            "wire:1600,1599,in=true",
-                            "relative:647,0"),t.p.wireEvents);
+                        frame(t); EGL14.nextFrame.release(); frame(t);
+                        for (int count:new int[]{1,5}) {
+                            t.s.setTrackpadMode(true);
+                            for (int i=-1;i<count;i++) {
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,0,0));
+                                t.s.onTouchEvent(event(MotionEvent.ACTION_UP,i<0?205:80/count,0));
+                            }
+                            equal(1416,t.p.hostX); equal(540,t.p.hostY);
+                        }
+                    } finally { stopRenderer(t,renderer); }
+                });
+                check("late frame dimensions and same-aspect resolution changes realign the right side",()->{
+                    Session t=new Session(2344,1080,2344,1080);
+                    t.p.setHostFrame(2160,3840); t.p.sizeUnavailable=true;
+                    t.s.setVideoQuarterTurns(1); t.s.setTrackpadMode(true); t.s.setSensitivity(1);
+                    Thread renderer=startRenderer(t);
+                    try {
+                        frame(t); EGL14.nextFrame.release(); frame(t);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_DOWN,0,0));
+                        // 画面中心到最后一列是 959 像素；不能把越界后被截断的一像素算入回程。
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,959,0));
+                        t.p.sizeUnavailable=false;
+                        for (int i=0;i<30;i++) { EGL14.nextFrame.release(); frame(t); }
+                        equal(3839,t.p.hostX); equal(1080,t.p.hostY);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,0,0));
+                        equal(1920,t.p.hostX); equal(1080,t.p.hostY);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,120,0));
+                        equal(2160,t.p.hostX);
+                        t.s.onTouchEvent(event(MotionEvent.ACTION_MOVE,480,270));
+                        equal(2880,t.p.hostX); equal(1620,t.p.hostY);
+                        t.p.setHostFrame(1080,1920);
+                        for (int i=0;i<300;i++) { EGL14.nextFrame.release(); frame(t); }
+                        equal(1440,t.p.hostX); equal(810,t.p.hostY);
                     } finally { stopRenderer(t,renderer); }
                 });
                 check("pointer lock relative mode accumulates sub-pixel drags without dropping slow motion",()->{
@@ -1097,11 +1228,8 @@ FIXTURES = {
                         hover(t,0,868);
                         hover(t,540,1172);
                         hover(t,1079,1475);
-                        equal(List.of(
-                            "wire:1,0,in=true",
-                            "wire:960,540,in=true",
-                            "wire:1080,1079,in=true",
-                            "relative:471,0"),t.p.wireEvents);
+                        equal(1919,t.p.hostX); equal(1079,t.p.hostY);
+                        equal(List.of("wire:1,0,in=true","wire:960,540,in=true"),t.p.wireEvents.subList(0,2));
                     } finally { stopRenderer(t,renderer); }
                 });
                 check("odd EGL letterbox margin stays inBounds on top and bottom edges",()->{

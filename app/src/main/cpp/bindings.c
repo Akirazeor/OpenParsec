@@ -147,11 +147,27 @@ Java_parsec_bindings_Parsec_clientSetDimensions(JNIEnv *env, jobject instance,
     ParsecClientSetDimensions(parsec, (uint32_t) x, (uint32_t) y, 1.0f);
 }
 
-JNIEXPORT void JNICALL
+static void captureFrameSize(ParsecFrame *frame, uint8_t *image, void *opaque)
+{
+    // 只取可见像素尺寸，不保存图像指针，也不使用含解码填充的 fullWidth/fullHeight。
+    if (frame->width && frame->height && frame->width <= INT32_MAX && frame->height <= INT32_MAX)
+        *(jlong *) opaque = ((jlong) frame->width << 32) | frame->height;
+}
+
+JNIEXPORT jlong JNICALL
+Java_parsec_bindings_Parsec_clientPollFrameSize(JNIEnv *env, jobject instance)
+{
+    Parsec *parsec = getPointer(env, instance, "parsec");
+    jlong size = 0;
+    ParsecStatus status = ParsecClientPollFrame(parsec, captureFrameSize, 0, &size);
+    return status < 0 ? (jlong) status : size;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_parsec_bindings_Parsec_clientGLRenderFrame(JNIEnv *env, jobject instance)
 {
     Parsec *parsec = getPointer(env, instance, "parsec");
-    ParsecClientGLRenderFrame(parsec, 0);
+    return ParsecClientGLRenderFrame(parsec, 0) == PARSEC_OK ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

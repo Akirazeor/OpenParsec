@@ -30,7 +30,10 @@ public class Parsec {
     public native void clientPollAudio();
     public native void clientDestroy();
     public native void clientSetDimensions(int x, int y);
-    public native void clientGLRenderFrame();
+    /** 非阻塞取一帧的可见宽高（高 32 位宽、低 32 位高），无新帧返回 0，错误返回负状态码。 */
+    public native long clientPollFrameSize();
+    /** 仅渲染了新视频帧时返回 true，超时重绘旧帧不算。 */
+    public native boolean clientGLRenderFrame();
     public native void clientGLDestroy();
     public native int clientSendMouseMotion(boolean relative, int x, int y);
     public native int clientSendMouseButton(int button, boolean pressed);

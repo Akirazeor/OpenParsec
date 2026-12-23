@@ -26,8 +26,8 @@ final class VideoRotation {
         final float[] visibleRect = new float[4];
         /** 竖屏编码流旋转 90°/270° 且目标越过 SDK {@code wireX <= frameW} 夹紧边界时为 true。 */
         boolean overflowRight;
-        final float[] clampedDesktopPoint = new float[2];
-        final float[] overflowDelta = new float[2];
+        int frameWidth, frameHeight;
+        int targetX, targetY;
     }
 
     private VideoRotation() {}
@@ -39,8 +39,6 @@ final class VideoRotation {
      */
     static void mapViewPointToSdk(float[] point, ViewportLayout layout) {
         layout.overflowRight = false;
-        layout.overflowDelta[0] = 0f;
-        layout.overflowDelta[1] = 0f;
         int turns = layout.quarterTurns & QUARTER_MASK;
         boolean hasViewport = layout.glViewportWidth > 0 && layout.glViewportHeight > 0;
         if (turns == 0 || !hasViewport) {
@@ -59,8 +57,6 @@ final class VideoRotation {
         }
         float deskU = clamp((point[0] - screenRect[0]) / screenWidth, 0f, 1f);
         float deskV = clamp((point[1] - screenRect[1]) / screenHeight, 0f, 1f);
-        layout.clampedDesktopPoint[0] = screenRect[0] + deskU * screenWidth;
-        layout.clampedDesktopPoint[1] = screenRect[1] + deskV * screenHeight;
         boolean portraitStreamRotated = ((turns & 1) != 0) && layout.glViewportWidth < layout.glViewportHeight;
         if (portraitStreamRotated) {
             mapRotatedPortraitStream(point, deskU, deskV, layout);
@@ -76,7 +72,7 @@ final class VideoRotation {
 
     /**
      * 竖屏编码流（frameW < frameH）旋转 90°/270° 为横向桌面（desktopW=frameH, desktopH=frameW）时的分区映射：
-     * 左半区（rawSdkX <= vpX + vpW）直接 1:1 绝对映射；越过 SDK wireX 夹紧边界的右半区输出接缝锚点与相对溢出增量。
+     * 左侧由 SDK 缩放绝对坐标；分界点起以主机像素计算目标，避免相对位移被当作视口像素。
      */
     private static void mapRotatedPortraitStream(float[] point, float deskU, float deskV, ViewportLayout layout) {
         int bufTop = layout.bufferHeight - (layout.glViewportY + layout.glViewportHeight);
@@ -84,13 +80,41 @@ final class VideoRotation {
         float rawSdkX = layout.glViewportX + deskU * layout.glViewportHeight;
         float rawSdkY = bufTop + deskV * layout.glViewportWidth;
         float seamSdkX = layout.glViewportX + layout.glViewportWidth;
+        if (rawSdkX >= seamSdkX) {
+            layout.overflowRight = true;
+            // 取到可见帧尺寸前暂用原视口比例；尺寸到达后重新定位。
+            int width = layout.frameHeight > 0 ? layout.frameHeight : layout.glViewportHeight;
+            int height = layout.frameWidth > 0 ? layout.frameWidth : layout.glViewportWidth;
+            layout.targetX = desktopPixel(deskU, point[0], layout.visibleRect[2], width);
+            layout.targetY = desktopPixel(deskV, point[1], layout.visibleRect[3], height);
+        }
         point[0] = clampToSdkAxis(rawSdkX, layout.glViewportX, rightMargin, layout.glViewportWidth);
         point[1] = clampToSdkAxis(rawSdkY, bufTop, layout.glViewportY, layout.glViewportHeight);
-        if (rawSdkX > seamSdkX) {
-            layout.overflowRight = true;
-            layout.overflowDelta[0] = rawSdkX - seamSdkX;
-            layout.overflowDelta[1] = 0f;
+    }
+
+    private static int desktopPixel(float fraction, float position, float end, int pixels) {
+        // 缩小显示时，最后一个可见像素仍应可达主机最后一列或一行。
+        return position >= end - 1f ? pixels - 1 : Math.min(pixels - 1, Math.round(fraction * pixels));
+    }
+
+    /** 还原实际发出的整数锚点；缩小显示时，视口最后一列不一定映射到帧宽。 */
+    static void mapAnchorToDesktop(float[] anchor, ViewportLayout layout) {
+        if (layout.frameWidth == 0) {
+            anchor[0] = layout.glViewportWidth;
+            anchor[1] = layout.targetY;
+            return;
         }
+        float scale = Math.min((float) layout.bufferWidth / layout.frameWidth,
+                (float) layout.bufferHeight / layout.frameHeight);
+        anchor[0] = anchorPixel((int) anchor[0], layout.bufferWidth, layout.frameWidth, scale);
+        anchor[1] = anchorPixel((int) anchor[1], layout.bufferHeight, layout.frameHeight, scale);
+    }
+
+    private static int anchorPixel(int sdk, int buffer, int pixels, float scale) {
+        float span = pixels * scale;
+        int value = (int) Math.rint((sdk - (buffer - span) * 0.5f) * (pixels / span));
+        // SDK 把最后一个像素编码为该轴的上界。
+        return value == pixels - 1 ? pixels : value;
     }
 
     /** 将退出相对模式时的 SDK 屏幕坐标还原到本地有效画面。 */
